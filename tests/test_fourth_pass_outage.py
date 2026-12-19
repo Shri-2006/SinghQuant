@@ -378,3 +378,48 @@ def test_a_long_run_that_ends_uncleanly_is_counted(db_path):
         clock.advance(4)
         _, unclean = lifecycle.record_start(db_path)
     assert unclean == 1
+
+
+# ---------------------------------------------------------------------------
+# Scenario 16: the process (re)starts while the network is already down
+# ---------------------------------------------------------------------------
+
+def test_start_during_an_outage_stays_alive_and_reconciles_when_back(db_path):
+    clock, schedule, api = _world(db_path, [(1, 2 * H, {"broker", "market_data"})])
+    clock.t = 2                                                # the fixture was seeded just before the outage
+    with db_connection(db_path) as conn:                       # an order left open by the previous run
+        conn.execute("UPDATE orders SET status = 'unresolved' WHERE symbol = 'SPY' AND strategy = 'stable'")
+    ctx = _ctx(api, clock, schedule, db_path, decide=lambda *a: Decision("BUY", 1))
+    res = simulate(ctx, api, clock, 3 * H, db_path)
+    assert res.watchdog_failures == []
+    assert _status_during(res, 600, 2 * H) == {"DEGRADED"}
+    assert all(r is False for t, s, r, d in res.heartbeats if t < 2 * H)        # never ready while down
+    assert not any(o["status"] in ("unresolved", "submitting")
+                   for o in portfolio.open_orders("stable", db_path=db_path))   # reconciled once back
+    assert any("reconciliation complete" in line for line in res.log)
+
+
+# ---------------------------------------------------------------------------
+# Scenario 19: the database is locked (e.g. by a backup) longer than the busy timeout
+# ---------------------------------------------------------------------------
+
+def test_database_locked_by_a_backup_degrades_and_recovers(db_path, monkeypatch):
+    import sqlite3
+    from strategies import common
+    clock, schedule, api = _world(db_path, [])
+    ctx = _ctx(api, clock, schedule, db_path)
+    real = common.portfolio.ensure_strategy_state
+    locked_until = [0.0]
+
+    def maybe_locked(strategy, db_path=None):
+        if 1800 <= clock.t < 1800 + locked_until[0]:
+            raise sqlite3.OperationalError("database is locked")
+        return real(strategy, db_path)
+    locked_until[0] = 600                                      # ten minutes of "database is locked"
+    monkeypatch.setattr(common.portfolio, "ensure_strategy_state", maybe_locked)
+    res = simulate(ctx, api, clock, 2 * H, db_path)
+    assert res.watchdog_failures == []
+    reasons = {d for t, s, r, d in res.heartbeats if 1800 <= t < 2400 and s == "DEGRADED"}
+    assert reasons and all("storage" in d for d in reasons)
+    assert not any("INTERNAL FAULT" in line for line in res.log)
+    assert res.heartbeats[-1][1] == "RUNNING"

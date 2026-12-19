@@ -1210,7 +1210,20 @@ def run_forever(ctx, api=None, sleep_fn=None, max_cycles=None, stop_event=None):
     rng = ctx.runtime.get("rng") or random.random
     api = api or get_api(s, stop_event=stop)
     print(f"{s} bot started (paper endpoint check: {getattr(api, '_base_url', 'n/a')})")
-    portfolio.ensure_strategy_state(s, ctx.db_path)
+    attempt = 0
+    while not stop.is_set():
+        try:
+            portfolio.ensure_strategy_state(s, ctx.db_path)
+            break
+        except Exception as e:
+            if classify_exception(e) is None:
+                raise                       # schema / programming error: the thread dies, the watchdog reports it
+            attempt += 1                    # database busy (e.g. a backup): retry, do not die (F-14)
+            _throttle(ctx)(f"{s}:startup-storage", f"[{s}] storage unavailable at startup ({short_error(e)}); "
+                                                   f"retrying (attempt {attempt})")
+            sleep_fn(backoff_delay(attempt, OUTAGE_BACKOFF_BASE_SECONDS, OUTAGE_BACKOFF_MAX_SECONDS, rng))
+    if stop.is_set():
+        return
     try:
         reconcile_open_orders(api, s, ctx.db_path)
     except Exception as e:

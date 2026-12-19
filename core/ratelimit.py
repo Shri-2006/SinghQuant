@@ -57,6 +57,15 @@ def set_shutdown_event(event):
     _SHUTDOWN = event
 
 
+def sleep_unless_shutdown(seconds):
+    """Sleeps up to `seconds`; returns True (early) if the process is shutting down."""
+    ev = _SHUTDOWN
+    if ev is None:
+        time.sleep(seconds)
+        return False
+    return ev.wait(seconds)
+
+
 def credential_id(credential):
     """Short, non-reversible identifier of a credential (never the credential itself)."""
     if not credential:

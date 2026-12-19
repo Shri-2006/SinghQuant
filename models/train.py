@@ -25,7 +25,7 @@ import pickle #to save python objects to file and go back. XGBoost will use .pkl
 import numpy as np #numpy is used by XGBoost and sklearn for math operations in arrays
 import pandas as pd #DataFrames library
 from core.features import build_features #OHLCV into indicators, i built this
-from core.config import STABLE_ASSETS, RISKY1_ASSETS, RETRAIN_INTERVAL_DAYS
+from core.config import STABLE_ASSETS, RISKY1_ASSETS, RETRAIN_INTERVAL_DAYS, MIN_TRAINING_ROWS_PER_TICKER
 
 from models import artifacts
 
@@ -122,6 +122,27 @@ def train_model(X_train, Y_train, X_test=None, Y_test=None):
     return model, accuracy
 
 
+def _fmt_accuracy(accuracy):
+    return "n/a (no held-out rows)" if accuracy is None else f"{accuracy: .2%}"
+
+
+def training_completeness(tickers, prepared, min_rows=MIN_TRAINING_ROWS_PER_TICKER):
+    """
+    Fourth pass F-13. Returns a list of problems (empty = complete). A model is
+    published only when EVERY configured ticker produced at least `min_rows`
+    usable rows: a retrain during a market-data outage or a rate-limit storm
+    used to publish a model trained on whichever tickers happened to answer,
+    silently replacing a complete one.
+    """
+    problems = []
+    for t in tickers:
+        if t not in prepared:
+            problems.append(f"{t}: no data")
+        elif prepared[t] < min_rows:
+            problems.append(f"{t}: only {prepared[t]} usable rows (need {min_rows})")
+    return problems
+
+
 def _strategy_for(filename):
     return filename.split("_model")[0] if "_model" in filename else None
 
@@ -200,12 +221,16 @@ def train_and_save(strategy, start, end, test_size=0.2, delay=12):
         return None
     Xtr, Xte, Ytr, Yte = [], [], [], []
     data=get_multiple_tickers(tickers,start,end, delay=delay)
+    prepared = {}
     for t, df in data.items():
         X,Y=prepare_data(df,t)
+        prepared[t] = len(X)
         a,b,c,d = time_split(X, Y, test_size)
         Xtr.append(a); Xte.append(b); Ytr.append(c); Yte.append(d)
-    if not Xtr:
-        print(f"No training data for {strategy}; model not updated")
+    problems = training_completeness(tickers, prepared)
+    if problems:
+        print(f"[models] {strategy} retrain INCOMPLETE; the current model is kept, nothing published: "
+              + "; ".join(problems))
         return None
     model,accuracy=train_model(np.vstack(Xtr),np.concatenate(Ytr),np.vstack(Xte),np.concatenate(Yte))
     import sklearn, xgboost
@@ -215,7 +240,7 @@ def train_and_save(strategy, start, end, test_size=0.2, delay=12):
         "feature_columns": FEATURE_COLUMNS, "n_features": len(FEATURE_COLUMNS),
         "xgboost": xgboost.__version__, "scikit_learn": sklearn.__version__,
     })
-    print(f"{strategy} model was trained; out-of-time accuracy {accuracy: .2%}")
+    print(f"{strategy} model was trained; out-of-time accuracy {_fmt_accuracy(accuracy)}")
     return model, accuracy
 
 

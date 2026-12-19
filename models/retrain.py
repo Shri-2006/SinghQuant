@@ -22,10 +22,18 @@ def retrain_all():
     from models.train import train_and_save  # imported lazily so the scheduler can start without ML deps loaded
     print(f"Retraining all models at {datetime.now()}...")
     start,end=get_date_range()
-    train_and_save("stable",start,end)
-    train_and_save("risky1",start,end)
-    print("Retraining has been completed. \n")
-    return
+    results = {}
+    for strategy in ("stable", "risky1"):
+        # Fourth pass F-13: one strategy's failure (data outage, bad rows) must not
+        # stop the other's retrain, and must never leave a half-published model:
+        # publication is atomic and only happens after a complete training set.
+        try:
+            results[strategy] = train_and_save(strategy, start, end) is not None
+        except Exception as e:
+            results[strategy] = False
+            print(f"[retrain] {strategy} retrain FAILED, current model kept: {type(e).__name__}: {e}")
+    print(f"Retraining has been completed: {results}\n")
+    return results
 
 def first_run_time(interval_days=RETRAIN_INTERVAL_DAYS, now=None):
     """First retrain happens one full interval after boot, never at boot."""

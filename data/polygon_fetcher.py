@@ -128,16 +128,31 @@ def get_latest_bar(ticker, timespan="day", api_key=None, lookback_days=200):
 
 
 def get_multiple_tickers(tickers, start, end, timespan="day", api_key=None, delay=12):
-    """Fetch hisotrical data for multiple tickers with a rate limit delay of 12 to prevent rate limiting"""
+    """
+    Fetch historical data for multiple tickers with a delay between requests.
+    Fourth pass F-13: a failure for one ticker no longer aborts the others (the
+    caller's completeness gate decides whether the result is usable), and the
+    delay ends at once when the process is shutting down.
+    """
+    from core.ratelimit import sleep_unless_shutdown
     data = {}
-    for t in tickers:
+    for i, t in enumerate(tickers):
         print(f"Fetching ticker {t}...")
-        df = get_historical_data(t, start, end, timespan, api_key=api_key)
-        if not df.empty:
+        try:
+            df = get_historical_data(t, start, end, timespan, api_key=api_key)
+        except ShutdownRequested:
+            print("Shutdown requested; historical fetch abandoned")
+            break
+        except Exception as e:
+            print(f"Warning: fetching {t} failed ({type(e).__name__}: {str(e)[:200]}); skipping")
+            df = None
+        if df is not None and not df.empty:
             data[t] = df
-        else:
+        elif df is not None:
             print(f"Warning: no data for {t}, skipping")
-        time.sleep(delay)
+        if i < len(tickers) - 1 and sleep_unless_shutdown(delay):
+            print("Shutdown requested; historical fetch abandoned")
+            break
     return data
 
 

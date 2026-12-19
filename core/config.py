@@ -258,7 +258,7 @@ RATE_LIMIT_COOLDOWN_MAX_SECONDS = 300  # cap for Retry-After and for repeated-42
 # it is alerted after this long, and again every MODEL_ALERT_REPEAT_SECONDS.
 UNRESOLVED_ORDER_ALERT_SECONDS = 3600
 
-# Fourth pass F-12: a retrained model is only published when every configured
+# Fourth pass F-13: a retrained model is only published when every configured
 # ticker returned at least this many usable training rows (after features and
 # labels). Otherwise the previous verified model stays in place.
 MIN_TRAINING_ROWS_PER_TICKER = 200

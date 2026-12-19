@@ -239,10 +239,12 @@ def test_train_and_save_publishes_with_metadata(model_dir, monkeypatch):
     import data.polygon_fetcher as pf
     from models import train
     def fake_fetch(tickers, start, end, delay=12, **kw):
-        idx = pd.date_range("2024-01-01", periods=260, freq="D")
+        # Every configured ticker, with enough history: since fourth pass F-13 a
+        # model is only published from a complete training set.
+        idx = pd.date_range("2024-01-01", periods=400, freq="D")
         rng = np.random.default_rng(1)
         out = {}
-        for t in tickers[:2]:
+        for t in tickers:
             close = 100 + np.cumsum(rng.normal(size=len(idx)))
             out[t] = pd.DataFrame({"open": close, "high": close + 1, "low": close - 1, "close": close,
                                    "volume": rng.integers(1e5, 2e5, len(idx)).astype(float)}, index=idx)

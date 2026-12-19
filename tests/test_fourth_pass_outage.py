@@ -423,3 +423,7 @@ def test_database_locked_by_a_backup_degrades_and_recovers(db_path, monkeypatch)
     assert reasons and all("storage" in d for d in reasons)
     assert not any("INTERNAL FAULT" in line for line in res.log)
     assert res.heartbeats[-1][1] == "RUNNING"
+    # the storage outage is closed once cycles complete again (not reported for ever)
+    assert any("storage RECOVERED" in line for line in res.log)
+    assert not ctx.runtime["health"]["storage"].failing
+    assert _status_during(res, 2400 + 600, 2 * H) == {"RUNNING"}

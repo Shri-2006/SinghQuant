@@ -934,14 +934,20 @@ def _alert_unresolved_orders(ctx, stale):
                     "`python -m tools.reconcile_order`.", None)
 
 
-def _progress_heartbeat(ctx, status="RUNNING"):
+def _progress_heartbeat(ctx, status=None):
     """
     Intermediate liveness heartbeat inside a cycle. Suppressed while the
     strategy is FAULTING (its previous cycle ended in an internal error), so
     a persistent programming fault cannot keep itself looking alive (F-02).
+    While a service is failing the status stays DEGRADED: during a market-data
+    outage the status no longer flips RUNNING/DEGRADED within every cycle.
     """
-    if not ctx.runtime.get("fault_streak"):
-        log_heartbeat(ctx.name, status, ctx.db_path)
+    if ctx.runtime.get("fault_streak"):
+        return
+    if status is None:
+        failing = any(h.failing for h in ctx.runtime.get("health", {}).values())
+        status = "DEGRADED" if failing else "RUNNING"
+    log_heartbeat(ctx.name, status, ctx.db_path)
 
 
 def run_cycle(ctx, api, sleep_fn=time.sleep, now=None):
@@ -1236,6 +1242,15 @@ def run_forever(ctx, api=None, sleep_fn=None, max_cycles=None, stop_event=None):
         cycles += 1
         try:
             summary = run_cycle(ctx, api, sleep_fn)
+            # A cycle that returned had working storage and met no unguarded external
+            # failure: close any such outage opened by the handler below, so it stops
+            # being reported (and DEGRADED status stops being written) after recovery.
+            for service in ("storage", "external service"):
+                tracker = ctx.runtime.get("health", {}).get(service)
+                if tracker is not None and tracker.failing:
+                    recovered = tracker.success()
+                    if recovered is not None:
+                        _outage_recovered(ctx, tracker, recovered)
             if ctx.runtime.get("fault_streak"):
                 print(f"[{s}] cycle completed again after {ctx.runtime['fault_streak']} failed cycle(s)")
                 ctx.runtime["fault_streak"] = 0

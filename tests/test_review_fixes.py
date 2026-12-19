@@ -740,3 +740,184 @@ def test_separate_processes_never_both_submit_one_symbol(db_path, tmp_path):
     assert len(portfolio.open_orders("stable", "SPY", db_path)) == 1
     assert portfolio.available_budget("stable", db_path) == pytest.approx(
         portfolio.get_strategy_state("stable", db_path)["cash_budget"] - 100.0)
+
+
+# ---------------------------------------------------------------------------
+# R7: what counts as an outage, and what counts as recovery
+# ---------------------------------------------------------------------------
+
+import requests                                               # noqa: E402
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer   # noqa: E402
+from polygon.exceptions import BadResponse                    # noqa: E402
+from core.resilience import (classify_exception, SERVER_ERROR, TIMEOUT, AUTH,   # noqa: E402
+                             RATE_LIMITED as RATE)
+from tests.fakes import FakeAPIError as _FakeAPIError         # noqa: E402
+
+
+def _raised_while_handling(outer, inner):
+    try:
+        try:
+            raise inner
+        except Exception:
+            raise outer
+    except Exception as e:
+        return e
+
+
+def _raised_from(outer, cause):
+    try:
+        raise outer from cause
+    except Exception as e:
+        return e
+
+
+@pytest.mark.parametrize("exc", [
+    KeyError("timeout"),
+    AttributeError("'NoneType' object has no attribute 'timed out'"),
+    TypeError("rate limit must be an int"),
+    IndexError("connection reset index"),
+    ZeroDivisionError("too many requests / 0"),
+    # A programming error raised while handling a real outage is still a programming error.
+    _raised_while_handling(KeyError("close"), requests.exceptions.ReadTimeout("read timed out")),
+    _raised_while_handling(AttributeError("x"), _FakeAPIError("service unavailable", 503)),
+    # A generic wrapper whose only "evidence" is a programming error's text.
+    _raised_from(RuntimeError("fetch failed"), KeyError("timeout")),
+], ids=["keyerror", "attributeerror", "typeerror", "indexerror", "zerodivision", "keyerror-during-timeout",
+        "attributeerror-during-503", "wrapped-keyerror"])
+def test_programming_errors_are_never_classified_as_outages(exc):
+    assert classify_exception(exc) is None
+
+
+@pytest.mark.parametrize("exc,expected", [
+    (requests.exceptions.ReadTimeout("read timed out"), TIMEOUT),
+    (_raised_while_handling(requests.exceptions.ReadTimeout("read timed out"), KeyError("x")), TIMEOUT),
+    (Exception("HTTPSConnectionPool: Read timed out. (read timeout=10)"), TIMEOUT),
+    (_FakeAPIError("read timed out", None), TIMEOUT),
+    (RuntimeError("too many requests"), RATE),
+    (BadResponse("<html>502 Bad Gateway</html>"), SERVER_ERROR),
+    (BadResponse("<html><body>Please sign in to the hotel network</body></html>"), SERVER_ERROR),
+    (BadResponse(""), SERVER_ERROR),
+    (BadResponse("upstream connect error or disconnect/reset before headers"), SERVER_ERROR),
+    (BadResponse('{"status":"ERROR","error":"You\'ve exceeded the maximum requests per minute"}'), RATE),
+    # Polygon's own JSON error without a status stays unclassified (not an outage).
+    (BadResponse('{"status":"ERROR","request_id":"x","error":"Invalid ticker"}'), None),
+], ids=["requests-timeout", "timeout-during-keyerror", "sdk-text-timeout", "fake-sdk-timeout", "generic-429-text",
+        "polygon-html-502", "captive-portal", "empty-body", "proxy-text", "polygon-json-429", "polygon-json-error"])
+def test_external_failures_are_still_recognised(exc, expected):
+    assert classify_exception(exc) == expected
+
+
+class _Reply:
+    """Local HTTP server on 127.0.0.1 returning one configured reply. No external host."""
+
+    def __init__(self):
+        self.reply = (200, "application/json", b'{"results":[],"status":"OK","resultsCount":0}')
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                status, ctype, body = outer.reply
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.httpd.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+
+@pytest.fixture
+def polygon_reply(monkeypatch):
+    """data.polygon_fetcher.get_historical_data wired to the local server through the real pool."""
+    from polygon import RESTClient
+    from core.ratelimit import RateLimiter
+    import data.polygon_fetcher as pf
+    srv = _Reply()
+    limiter = RateLimiter("polygon", 1000)
+    client = RESTClient(api_key="DUMMY-KEY-R7", base=srv.url, retries=0)
+    client.client = pf._limited_pool(limiter, client.headers)
+    monkeypatch.setitem(pf._CLIENTS, "DUMMY-KEY-R7", client)
+    yield srv, limiter, lambda: pf.get_historical_data("SPY", "2026-01-01", "2026-12-18", api_key="DUMMY-KEY-R7")
+    srv.httpd.shutdown()
+    srv.httpd.server_close()
+
+
+@pytest.mark.parametrize("status,ctype,body,expected", [
+    (502, "text/html", b"<html>502 Bad Gateway</html>", SERVER_ERROR),
+    (503, "application/json", b'{"status":"ERROR","error":"Service Unavailable"}', SERVER_ERROR),
+    (401, "application/json", b'{"status":"NOT_AUTHORIZED","message":"Unknown API Key"}', AUTH),
+    (429, "application/json", b'{"status":"ERROR","error":"slow down"}', RATE),
+    (404, "application/json", b'{"status":"NOT_FOUND","message":"Not found"}', None),
+], ids=["502-html", "503-json", "401", "429", "404"])
+def test_the_fetcher_keeps_the_http_status_the_sdk_drops(polygon_reply, status, ctype, body, expected):
+    from data.polygon_fetcher import MarketDataHTTPError
+    srv, limiter, fetch = polygon_reply
+    srv.reply = (status, ctype, body)
+    with pytest.raises(MarketDataHTTPError) as e:
+        fetch()
+    assert e.value.status_code == status and isinstance(e.value.__cause__, BadResponse)
+    assert classify_exception(e.value) == expected
+    assert (limiter.cooling_down() > 0) == (status == 429)
+
+
+def test_a_normal_reply_still_returns_data(polygon_reply):
+    srv, _limiter, fetch = polygon_reply
+    srv.reply = (200, "application/json",
+                 b'{"results":[{"t":1766034000000,"o":1,"h":2,"l":0.5,"c":1.5,"v":10}],"status":"OK","resultsCount":1}')
+    frame = fetch()
+    assert list(frame["close"]) == [1.5]
+
+
+def _scripted(script):
+    """fetch_frame that returns (or raises) the current entry for each ticker."""
+    def fetch(ticker):
+        item = script[ticker]
+        if isinstance(item, BaseException):
+            raise item
+        return item
+    return fetch
+
+
+def _market(ctx):
+    return ctx.runtime["health"]["market_data"]
+
+
+def test_a_market_data_outage_clears_only_when_usable_data_arrives(db_path):
+    api = FakeAlpaca(prices={"SPY": 100})
+    script = {"SPY": requests.exceptions.ReadTimeout("read timed out")}
+    ctx = make_ctx("stable", api, {"SPY": None}, fetch_frame=_scripted(script), db_path=db_path)
+    assert run_cycle(ctx, api, **FAST)["ready"] is False
+    assert _market(ctx).failing
+    # The provider answers again, but with nothing usable: no evidence of recovery.
+    for nothing in (None, _bad_close(float("nan")), _bad_close(0.0), KeyError("close")):
+        script["SPY"] = nothing
+        assert run_cycle(ctx, api, **FAST)["ready"] is False
+        assert _market(ctx).failing
+    script["SPY"] = make_featured_df(price=100)
+    result = run_cycle(ctx, api, **FAST)
+    assert not _market(ctx).failing
+    assert result["ready"] is True
+
+
+def test_no_usable_frame_with_any_external_failure_is_an_outage(db_path):
+    api = FakeAlpaca(prices={"SPY": 100, "QQQ": 100})
+    script = {"SPY": requests.exceptions.ReadTimeout("read timed out"), "QQQ": KeyError("close")}
+    ctx = make_ctx("stable", api, {"SPY": None, "QQQ": None}, fetch_frame=_scripted(script), db_path=db_path)
+    result = run_cycle(ctx, api, **FAST)
+    assert _market(ctx).failing and result["ready"] is False
+    assert result["market_data_failures"] == ["SPY"]
+
+
+def test_partial_data_is_not_an_outage(db_path):
+    api = FakeAlpaca(prices={"SPY": 100, "QQQ": 100})
+    script = {"SPY": requests.exceptions.ReadTimeout("read timed out"), "QQQ": make_featured_df(price=100)}
+    ctx = make_ctx("stable", api, {"SPY": None, "QQQ": None}, fetch_frame=_scripted(script), db_path=db_path)
+    result = run_cycle(ctx, api, **FAST)
+    assert not _market(ctx).failing
+    assert result["market_data_failures"] == ["SPY"]

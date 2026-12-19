@@ -1084,16 +1084,24 @@ def run_cycle(ctx, api, sleep_fn=time.sleep, now=None):
         _progress_heartbeat(ctx)
         if ctx.per_ticker_sleep and i < len(symbols) - 1:
             sleep_fn(ctx.per_ticker_sleep)
-    if symbols and len(external_failures) == len(symbols):
-        market.failure(*first_failure)                       # nothing came back: market data is down
+    # Review R7: only data actually received (a frame with a usable close) is evidence
+    # that market data works. A cycle that received none never clears an outage, and
+    # one where at least one request failed for an external reason is an outage cycle.
+    usable = [t for t, df in frames.items()
+              if df is not None and len(df) and (_last_float(df, "close") or 0) > 0]
+    if symbols and not usable and external_failures:
+        market.failure(*first_failure)                       # nothing usable came back: market data is down
         _outage_alert(ctx, market)
-    else:
+    elif usable:
         recovered = market.success()
         if recovered is not None:
             _outage_recovered(ctx, market, recovered)
         if external_failures:
             _throttle(ctx)(f"{s}:partial-data", f"[{s}] market data unavailable for {external_failures} "
                                                 f"({first_failure[1]}: {short_error(first_failure[0])})")
+    elif market.failing:
+        _throttle(ctx)(f"{s}:no-usable-data", f"[{s}] no usable market data this cycle; "
+                                              f"the market data outage is not cleared")
     summary["market_data_failures"] = external_failures
     marks = {t: _last_float(df, "close") for t, df in frames.items() if df is not None and len(df)}
     marks = {t: p for t, p in marks.items() if p and p > 0}

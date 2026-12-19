@@ -12,6 +12,25 @@ from core.ratelimit import (shared_limiter, parse_retry_after, ShutdownRequested
 
 _CLIENTS = {}
 _CLIENTS_LOCK = threading.Lock()
+_LAST_REPLY = threading.local()      # HTTP status of this thread's latest Polygon reply
+
+
+class MarketDataHTTPError(Exception):
+    """
+    A Polygon reply other than 200, with its HTTP status (review R7). The SDK's
+    BadResponse keeps only the body, so a 502 behind an HTML page, a 401 and a
+    malformed request were told apart only by guessing from text; with the
+    status, core.resilience classifies 429 / 5xx / 401 / 403 exactly.
+    """
+
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        text = " ".join(str(body).split())
+        super().__init__(f"market data HTTP {status_code}: {text[:200]}")
+
+
+def last_reply_status():
+    return getattr(_LAST_REPLY, "status", None)
 
 
 def _limited_pool(limiter, headers):
@@ -39,7 +58,9 @@ def _limited_pool(limiter, headers):
                     raise ShutdownRequested(f"{method} market data request not sent: shutdown requested")
                 raise RateLimitWaitExceeded(f"{method} market data request not sent: rate-limit wait would "
                                             f"exceed {MAX_SINGLE_WAIT_SECONDS:.0f}s")
+            _LAST_REPLY.status = None
             resp = super().urlopen(method, url, redirect=redirect, **kw)
+            _LAST_REPLY.status = resp.status
             if resp.status == 429:
                 limiter.penalize(parse_retry_after(resp.headers.get("Retry-After")))
             elif resp.status < 400:
@@ -100,15 +121,24 @@ def get_historical_data(ticker, start, end, timespan="day", api_key=None):
     timespan: "day", "hour", or "minute"
     api_key: optional override — pass strategy-specific key to avoid rate limits
     """
+    from polygon.exceptions import BadResponse
     client = get_client(api_key)
-    bars = client.get_aggs(
-        ticker=ticker,
-        multiplier=1,
-        timespan=timespan,
-        from_=start,
-        to=end,
-        limit=50000
-    )
+    try:
+        bars = client.get_aggs(
+            ticker=ticker,
+            multiplier=1,
+            timespan=timespan,
+            from_=start,
+            to=end,
+            limit=50000
+        )
+    except BadResponse as e:
+        # The SDK raises BadResponse right after this thread's request returned
+        # through the pool, which recorded the reply's status (review R7).
+        status = last_reply_status()
+        if status is None or status == 200:
+            raise
+        raise MarketDataHTTPError(status, e) from e
     return bars_to_dataframe(bars)
 
 

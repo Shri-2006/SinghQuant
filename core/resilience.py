@@ -24,6 +24,7 @@ episode is logged in full, repeats are summarised at most every
 OUTAGE_LOG_REPEAT_SECONDS, and recovery is logged with the outage duration.
 """
 import errno
+import json
 import math
 import random
 import socket
@@ -51,6 +52,12 @@ _NETWORK_TEXT = ("temporary failure in name resolution", "name or service not kn
                  "nodename nor servname", "connection refused", "connection reset", "connection aborted",
                  "network is unreachable", "no route to host", "remote end closed connection")
 _TIMEOUT_TEXT = ("timed out", "timeout")
+# Built-in types that always mean a fault in THIS process (review R7). Their text is
+# never keyword-matched ("KeyError('timeout')" is a missing key, not a timeout), and one
+# that is the exception being handled is internal even when it was raised while
+# handling an external error: the watchdog must still see it.
+_PROGRAMMING_ERRORS = (LookupError, AttributeError, TypeError, NameError, AssertionError, ArithmeticError,
+                       ImportError, NotImplementedError, RecursionError, SyntaxError)
 # urllib3 2.x: NewConnectionError (and NameResolutionError) subclass ConnectTimeoutError,
 # so these names must be tested BEFORE the timeout check or a DNS failure reads as a timeout.
 _CONNECT_FAILURE_NAMES = {"NameResolutionError", "NewConnectionError"}
@@ -87,6 +94,29 @@ def _chain(exc, limit=8):
     return out
 
 
+def _is_json(text):
+    text = text.strip()
+    if not text.startswith(("{", "[")):
+        return False
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_opaque_provider_error(e):
+    """
+    polygon-api-client 1.16.3 raises BadResponse(body) for every non-200 reply and
+    drops the HTTP status. Polygon itself always answers in JSON; an HTML, plain-text
+    or empty body is a proxy, CDN, load balancer or captive portal reporting that the
+    service could not be reached ("<html>502 Bad Gateway</html>", review R7). That is
+    an external failure, like a non-JSON body seen by requests (see below).
+    """
+    t = type(e)
+    return t.__name__ == "BadResponse" and t.__module__.startswith("polygon") and not _is_json(str(e))
+
+
 def _is_timeout(e):
     names = {c.__name__ for c in type(e).__mro__}
     return bool(isinstance(e, (socket.timeout, TimeoutError)) or
@@ -112,7 +142,7 @@ def classify_exception(exc):
     dependency (the caller is healthy and should degrade and retry), or None
     when it is not recognisably external (treat it as an internal fault).
     """
-    if exc is None or isinstance(exc, (KeyboardInterrupt, SystemExit, MemoryError)):
+    if exc is None or isinstance(exc, (KeyboardInterrupt, SystemExit, MemoryError) + _PROGRAMMING_ERRORS):
         return None
     chain = _chain(exc)
     for e in chain:                         # an explicit HTTP status is the strongest evidence
@@ -128,11 +158,15 @@ def classify_exception(exc):
         if code in (401, 403):
             return AUTH
     for e in chain:
+        if isinstance(e, _PROGRAMMING_ERRORS):
+            continue
         text = str(e).lower()
         names = {c.__name__ for c in type(e).__mro__}
         if any(t in text for t in _RATE_LIMIT_TEXT):
             return RATE_LIMITED
         if any(t in text for t in _SERVER_TEXT):
+            return SERVER_ERROR
+        if _is_opaque_provider_error(e):
             return SERVER_ERROR
         if names & _CONNECT_FAILURE_NAMES or isinstance(e, socket.gaierror):
             return NETWORK
@@ -150,6 +184,8 @@ def classify_exception(exc):
         if _is_network(e):
             return NETWORK
     for e in chain:                         # last resort: transport failures that kept only their text
+        if isinstance(e, _PROGRAMMING_ERRORS):
+            continue
         text = str(e).lower()
         if any(t in text for t in _NETWORK_TEXT):
             return NETWORK

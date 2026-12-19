@@ -695,15 +695,25 @@ def submit_and_track(api, strategy, symbol, side, qty, signal_price, reason,
     if side == "buy":
         # Strict per-strategy budget (remediation R-3): the check and the reservation
         # (this order row) are one atomic transaction.
-        row_id, available = portfolio.reserve_buy_order(strategy, symbol, qty, signal_price, reason=reason,
-                                                        client_order_id=client_order_id, db_path=db_path)
+        try:
+            row_id, available = portfolio.reserve_buy_order(strategy, symbol, qty, signal_price, reason=reason,
+                                                            client_order_id=client_order_id, db_path=db_path,
+                                                            exclusive_symbol=True,
+                                                            blocking_statuses=UNVERIFIED_LOCAL_STATUSES)
+        except portfolio.OrderConflict as e:
+            # Review R6: the open-order and unknown-outcome checks above ran outside
+            # this transaction; a second worker can pass them at the same moment.
+            return OrderResult(strategy, symbol, side, qty, "refused", message=f"{e}; not submitting another")
         if row_id is None:
             return OrderResult(strategy, symbol, side, qty, "refused",
                                message=f"insufficient strategy budget: order ~${qty * (signal_price or 0):.2f} "
                                        f"exceeds available ${available:.2f}")
     else:
-        row_id = portfolio.record_order(strategy, symbol, side, qty, signal_price, "submitting", reason=reason,
-                                        client_order_id=client_order_id, db_path=db_path)
+        try:
+            row_id = portfolio.reserve_sell_order(strategy, symbol, qty, signal_price, reason=reason,
+                                                  client_order_id=client_order_id, db_path=db_path)
+        except portfolio.OrderConflict as e:
+            return OrderResult(strategy, symbol, side, qty, "refused", message=f"{e}; not submitting")
     try:
         order = api.submit_order(symbol=broker_symbol, qty=qty, side=side, type="market",
                                  time_in_force=time_in_force, client_order_id=client_order_id)

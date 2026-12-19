@@ -557,3 +557,186 @@ def test_kill_switch_reports_only_confirmed_closes(db_path):
     reason = get_trades_full("stable", db_path)[-1]["reason"]
     assert "1 of 2 own positions confirmed closed; still open: ['QQQ']" in reason
     assert "still open: ['QQQ']" in alerts[-1]
+
+
+# ---------------------------------------------------------------------------
+# R6: the symbol check and the reservation are one transaction, on both sides
+# ---------------------------------------------------------------------------
+
+import os                                                     # noqa: E402
+import subprocess                                             # noqa: E402
+import sys                                                    # noqa: E402
+import threading                                              # noqa: E402
+from concurrent.futures import ThreadPoolExecutor             # noqa: E402
+
+
+def _race(api, monkeypatch, *calls):
+    """Runs the submit calls on separate threads, all past the early checks before any reserves."""
+    gate = threading.Barrier(len(calls), timeout=5)
+    original = ex.broker_position_qty
+
+    def at_position_lookup(*args, **kw):
+        gate.wait()
+        return original(*args, **kw)
+
+    monkeypatch.setattr(ex, "broker_position_qty", at_position_lookup)
+    with ThreadPoolExecutor(max_workers=len(calls)) as workers:
+        futures = [workers.submit(c) for c in calls]
+        return [f.result(timeout=10) for f in futures]
+
+
+def _live_orders(strategy, symbol, db_path):
+    return portfolio.open_orders(strategy, symbol, db_path)
+
+
+def test_concurrent_buy_and_sell_of_one_symbol_submit_only_one(db_path, monkeypatch):
+    api = FakeAlpaca(prices={"SPY": 100})
+    ex.submit_and_track(api, "stable", "SPY", "buy", 2, 100.0, "entry", db_path=db_path, **FAST)
+    api.fill_mode = "pending"
+    before = len(api.submitted)
+    results = _race(api, monkeypatch,
+                    lambda: ex.submit_and_track(api, "stable", "SPY", "sell", 2, 100.0, "exit",
+                                                wait=False, db_path=db_path),
+                    lambda: ex.submit_and_track(api, "stable", "SPY", "buy", 1, 100.0, "add",
+                                                wait=False, db_path=db_path))
+    assert len(api.submitted) == before + 1
+    refused = [r for r in results if r.status == "refused"]
+    assert len(refused) == 1 and "already has an open SPY" in refused[0].message
+    assert len(_live_orders("stable", "SPY", db_path)) == 1
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == pytest.approx(2.0)
+
+
+def test_two_concurrent_exits_submit_one_sell(db_path, monkeypatch):
+    api = FakeAlpaca(prices={"SPY": 100})
+    ex.submit_and_track(api, "stable", "SPY", "buy", 2, 100.0, "entry", db_path=db_path, **FAST)
+    api.fill_mode = "pending"
+    sell = lambda: ex.submit_and_track(api, "stable", "SPY", "sell", 2, 100.0, "stop", wait=False, db_path=db_path)
+    results = _race(api, monkeypatch, sell, sell)
+    assert _symbols(api, "sell") == ["SPY"]
+    assert [r.status for r in results].count("refused") == 1
+    # The one live sell still completes normally once the broker fills it.
+    api.fill_pending(_live_orders("stable", "SPY", db_path)[0]["broker_order_id"])
+    ex.reconcile_open_orders(api, "stable", db_path)
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == pytest.approx(0.0)
+
+
+def test_a_sell_sized_from_a_stale_read_never_takes_another_strategys_shares(db_path, monkeypatch):
+    """
+    Shared account: stable holds 2 SPY, risky1 holds 3. A second stable worker
+    reads the ledger and the broker while stable still holds 2, then a first
+    worker's exit fills. The late sell must be refused in its reservation:
+    at the broker it would succeed, against risky1's shares.
+    """
+    api = FakeAlpaca(prices={"SPY": 50})
+    ex.submit_and_track(api, "stable", "SPY", "buy", 2, 50.0, "entry", db_path=db_path, **FAST)
+    ex.submit_and_track(api, "risky1", "SPY", "buy", 3, 50.0, "entry", db_path=db_path, **FAST)
+    assert api.positions["SPY"]["qty"] == pytest.approx(5.0)
+    original = ex.broker_position_qty
+    fired = []
+
+    def first_exit_lands_in_between(*args, **kw):
+        seen = original(*args, **kw)
+        if not fired:
+            fired.append(None)                       # the first exit's own lookup passes straight through
+            fired[0] = ex.submit_and_track(api, "stable", "SPY", "sell", 2, 50.0, "first exit",
+                                           db_path=db_path, **FAST)
+        return seen
+
+    monkeypatch.setattr(ex, "broker_position_qty", first_exit_lands_in_between)
+    late = ex.submit_and_track(api, "stable", "SPY", "sell", 2, 50.0, "second exit", db_path=db_path, **FAST)
+    assert fired[0].status == "filled"
+    assert late.status == "refused" and "ledger now holds 0" in late.message
+    assert _symbols(api, "sell") == ["SPY"]
+    assert api.positions["SPY"]["qty"] == pytest.approx(3.0)
+    assert portfolio.get_position_qty("risky1", "SPY", db_path) == pytest.approx(3.0)
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == pytest.approx(0.0)
+
+
+def test_an_unknown_outcome_recorded_mid_submission_still_stops_the_entry(db_path, monkeypatch):
+    """R1 + R6: a lost acknowledgement written by another worker after this one's early check."""
+    api = FakeAlpaca(prices={"SPY": 100, "QQQ": 100})
+    original = ex.broker_position_qty
+
+    def other_worker_loses_an_ack(*args, **kw):
+        portfolio.record_order("stable", "QQQ", "buy", 1, 100.0, "unresolved", client_order_id="sq-other",
+                               db_path=db_path)
+        return original(*args, **kw)
+
+    monkeypatch.setattr(ex, "broker_position_qty", other_worker_loses_an_ack)
+    res = ex.submit_and_track(api, "stable", "SPY", "buy", 1, 100.0, "entry", db_path=db_path, **FAST)
+    assert res.status == "refused" and "unknown broker outcome" in res.message
+    assert api.submitted == []
+    assert portfolio.open_orders("stable", "SPY", db_path) == []
+
+
+def test_an_unknown_outcome_on_another_symbol_never_blocks_an_exit(db_path):
+    api = FakeAlpaca(prices={"SPY": 100, "QQQ": 100})
+    ex.submit_and_track(api, "stable", "SPY", "buy", 2, 100.0, "entry", db_path=db_path, **FAST)
+    portfolio.record_order("stable", "QQQ", "buy", 1, 100.0, "unresolved", client_order_id="sq-lost",
+                           db_path=db_path)
+    api.get_order_by_client_order_id = lambda cid: (_ for _ in ()).throw(TimeoutError("lookup timed out"))
+    res = ex.submit_and_track(api, "stable", "SPY", "sell", 2, 100.0, "stop", db_path=db_path, **FAST)
+    assert res.status == "filled"
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == pytest.approx(0.0)
+
+
+def test_a_refused_reservation_writes_nothing(db_path):
+    portfolio.ensure_strategy_state("stable", db_path)
+    first, _ = portfolio.reserve_buy_order("stable", "SPY", 1, 100.0, client_order_id="a", db_path=db_path,
+                                           exclusive_symbol=True)
+    assert first is not None
+    cash_left = portfolio.available_budget("stable", db_path)
+    with pytest.raises(portfolio.OrderConflict):
+        portfolio.reserve_buy_order("stable", "SPY", 1, 100.0, client_order_id="b", db_path=db_path,
+                                    exclusive_symbol=True)
+    with pytest.raises(portfolio.OrderConflict):
+        portfolio.reserve_sell_order("stable", "SPY", 1, 100.0, client_order_id="c", db_path=db_path)
+    assert [o["client_order_id"] for o in portfolio.open_orders("stable", db_path=db_path)] == ["a"]
+    assert portfolio.available_budget("stable", db_path) == pytest.approx(cash_left)
+    # Other symbols are unaffected; the default (direct budget callers) is unchanged.
+    assert portfolio.reserve_buy_order("stable", "QQQ", 1, 100.0, client_order_id="d", db_path=db_path,
+                                       exclusive_symbol=True)[0] is not None
+    assert portfolio.reserve_buy_order("stable", "SPY", 1, 100.0, client_order_id="e", db_path=db_path)[0] is not None
+
+
+_PROCESS_WORKER = r"""
+import os, sys, time
+sys.path.insert(0, os.getcwd())
+from core import execution as ex
+from tests.fakes import FakeAlpaca
+db, tag, meet, n = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+original = ex.broker_position_qty
+
+def rendezvous(*args, **kw):
+    open(os.path.join(meet, tag), "w").close()
+    deadline = time.monotonic() + 30
+    while len(os.listdir(meet)) < n and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return original(*args, **kw)
+
+ex.broker_position_qty = rendezvous
+api = FakeAlpaca(prices={"SPY": 100}, fill_mode="pending")
+res = ex.submit_and_track(api, "stable", "SPY", "buy", 1, 100, "same signal", wait=False, db_path=db)
+print(res.status, len(api.submitted))
+"""
+
+
+def test_separate_processes_never_both_submit_one_symbol(db_path, tmp_path):
+    """Two bot processes on one database: every worker passes its early check before any reserves."""
+    portfolio.ensure_strategy_state("stable", db_path)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    meet = tmp_path / "meet"
+    meet.mkdir()
+    n = 4
+    env = dict(os.environ, SINGHQUANT_DB_PATH=db_path)
+    procs = [subprocess.Popen([sys.executable, "-c", _PROCESS_WORKER, db_path, f"p{i}", str(meet), str(n)],
+                              cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+             for i in range(n)]
+    outs = [p.communicate(timeout=120) for p in procs]
+    assert all(p.returncode == 0 for p in procs), [o[1][-800:] for o in outs]
+    lines = [o[0].strip().splitlines()[-1].split() for o in outs]
+    assert sum(int(submitted) for _status, submitted in lines) == 1
+    assert [status for status, _n in lines].count("refused") == n - 1
+    assert len(portfolio.open_orders("stable", "SPY", db_path)) == 1
+    assert portfolio.available_budget("stable", db_path) == pytest.approx(
+        portfolio.get_strategy_state("stable", db_path)["cash_budget"] - 100.0)

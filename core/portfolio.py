@@ -622,11 +622,44 @@ def available_budget(strategy, db_path=None):
         return float(cash) - _reserved_buy_notional(conn, strategy)
 
 
-def reserve_buy_order(strategy, symbol, qty, signal_price, reason=None, client_order_id=None, db_path=None):
+class OrderConflict(Exception):
+    """
+    Raised by reserve_buy_order / reserve_sell_order when, inside the
+    reservation transaction, the strategy already has an open order for the
+    symbol or an order whose outcome is unknown (review R6). Nothing written.
+    """
+
+
+def _check_order_conflicts(conn, strategy, symbol, exclusive_symbol, blocking_statuses):
+    placeholders = ",".join("?" for _ in TERMINAL_ORDER_STATUSES)
+    if exclusive_symbol:
+        row = conn.execute(f'''SELECT id, side, status FROM orders WHERE strategy = ? AND symbol = ?
+                                AND LOWER(status) NOT IN ({placeholders}) LIMIT 1''',
+                           (strategy, symbol, *TERMINAL_ORDER_STATUSES)).fetchone()
+        if row is not None:
+            raise OrderConflict(f"{strategy} already has an open {symbol} {row[1]} order (row {row[0]}, {row[2]})")
+    if blocking_statuses:
+        marks = ",".join("?" for _ in blocking_statuses)
+        rows = conn.execute(f'''SELECT DISTINCT symbol FROM orders WHERE strategy = ?
+                                 AND LOWER(status) IN ({marks})''',
+                            (strategy, *[str(b).lower() for b in blocking_statuses])).fetchall()
+        if rows:
+            raise OrderConflict(f"{strategy} has order(s) with an unknown broker outcome ({sorted(r[0] for r in rows)})")
+
+
+def reserve_buy_order(strategy, symbol, qty, signal_price, reason=None, client_order_id=None, db_path=None,
+                      exclusive_symbol=False, blocking_statuses=()):
     """
     Atomically checks the budget and records a "submitting" buy order that
     reserves qty x signal_price. Returns (order_row_id, available_before);
     order_row_id is None when the budget is insufficient (nothing written).
+
+    Review R6: with `exclusive_symbol`, the same transaction also refuses
+    (OrderConflict) when the strategy already has an open order for `symbol`;
+    with `blocking_statuses`, when any of its orders is in one of them (an
+    unknown outcome, R1). The earlier check in submit_and_track ran BEFORE
+    this transaction, so two workers could both pass it and both submit.
+    The transaction ends before any broker call.
     """
     ensure_strategy_state(strategy, db_path)
     qty = float(qty)
@@ -639,6 +672,7 @@ def reserve_buy_order(strategy, symbol, qty, signal_price, reason=None, client_o
     now = utc_now_iso()
     with db_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _check_order_conflicts(conn, strategy, symbol, exclusive_symbol, blocking_statuses)
         cash = conn.execute('SELECT cash_budget FROM strategy_state WHERE strategy = ?', (strategy,)).fetchone()[0]
         available = float(cash) - _reserved_buy_notional(conn, strategy)
         if qty * price > available + BUDGET_TOLERANCE:
@@ -649,6 +683,34 @@ def reserve_buy_order(strategy, symbol, qty, signal_price, reason=None, client_o
                               VALUES (?,?,?,?,?,NULL,'submitting',0,NULL,?,?,?,?)''',
                            (strategy, symbol, "buy", qty, price, reason, now, now, client_order_id))
         return cur.lastrowid, available
+
+
+def reserve_sell_order(strategy, symbol, qty, signal_price, reason=None, client_order_id=None, db_path=None):
+    """
+    Review R6, sell side: in ONE transaction, refuses (OrderConflict) a sell
+    while the strategy has any open order for `symbol`, or for more than its
+    ledger holds right now, and otherwise records the "submitting" sell row.
+    Returns the order row id. Unknown outcomes on OTHER symbols never block
+    a sell: exits must stay possible. The transaction ends before any broker
+    call.
+    """
+    qty = float(qty)
+    if not (math.isfinite(qty) and qty > 0):
+        raise OrderConflict(f"invalid sell quantity {qty!r}")
+    now = utc_now_iso()
+    with db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _check_order_conflicts(conn, strategy, symbol, True, ())
+        row = conn.execute('SELECT qty FROM positions WHERE strategy = ? AND symbol = ?', (strategy, symbol)).fetchone()
+        owned = float(row[0]) if row else 0.0
+        if qty > owned * (1 + 1e-6) + 1e-9:
+            raise OrderConflict(f"{strategy} cannot sell {qty} {symbol}: the ledger now holds {owned}")
+        cur = conn.execute('''INSERT INTO orders (strategy, symbol, side, requested_qty, signal_price, broker_order_id,
+                                                  status, filled_qty, filled_avg_price, reason, submitted_at, updated_at,
+                                                  client_order_id)
+                              VALUES (?,?,?,?,?,NULL,'submitting',0,NULL,?,?,?,?)''',
+                           (strategy, symbol, "sell", qty, signal_price, reason, now, now, client_order_id))
+        return cur.lastrowid
 
 
 def update_order(order_row_id, status, filled_qty=None, filled_avg_price=None, broker_order_id=None, db_path=None,

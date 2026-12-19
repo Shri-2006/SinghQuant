@@ -75,7 +75,7 @@ main ones:
 | Baseline at `c99c4d0` | 310 passed |
 | Final pinned suite (`requirements-py311-pinned.txt` without torch) | **418 passed, 0 skipped, 0 deselected** |
 | Pre-fix reproductions on `c99c4d0` | 12 of 16 outage tests fail; partial fills book $518.00 instead of $530.00 |
-| Variant image (x86_64, no RL extras) | built; suite in it with `--network none`: 396 passed, 1 failed (RL test, gymnasium absent), 1 skipped (needs a git checkout) |
+| Variant image of the final commit (x86_64, no RL extras) | built; full suite in it with `--network none`: 408 passed, 1 failed and 1 collection error (both need gymnasium, an RL extra absent from this variant; 8 tests uncollected), 1 skipped (needs a git checkout) |
 
 **Readiness:**
 
@@ -372,13 +372,19 @@ are not errors. The pandas deprecation must be addressed before pandas 4
 
 - Built; the smoke test printed python 3.11.18, x86_64, numpy 2.2.6, pandas
   2.3.3, scikit-learn 1.7.2, xgboost 3.2.0.
-- `docker run --rm --network none ... pytest tests/ --ignore=tests/test_r1.py`:
-  **396 passed, 1 failed, 1 skipped.**
+- `docker run --rm --network none singhquant:fourth-pass-final python -m pytest
+  tests/ -q -p no:cacheprovider --continue-on-collection-errors`, on the
+  image of the final commit: **408 passed, 1 failed, 1 skipped, 1 collection
+  error.** Nothing was ignored or deselected.
   - The failure is the gymnasium RL test above (no RL extras in this variant).
+  - The collection error is `test_r1.py` (8 tests), which also needs
+    gymnasium.
   - The skip is `test_infra_compose.py:186` "not a git checkout", because
     `.git` is excluded from the image.
-  - `test_r1.py` was ignored because it cannot be collected without
-    gymnasium.
+- `python -m tools.outage_simulation --scenario dec18` inside the image:
+  `RESULT: PASS`.
+- An earlier build of the fourth commit gave 396 passed / 1 failed / 1
+  skipped, with `test_r1.py` ignored.
 - `.env` and `.env.production` placed in the build context did **not**
   appear in `/app`.
 

@@ -1367,7 +1367,7 @@ Since then, full-suite runs show no outbound attempts.
 | Baseline at `c99c4d0` | 310 passed, 0 skipped |
 | Final, pinned Python 3.11 venv (no torch) | **418 passed, 0 skipped, 0 deselected** (108 new tests in six files) |
 | Unpinned core install (`setup.sh` in a fresh uv venv; pandas 3.1.2, numpy 2.4.6) | all pass except the pre-existing RL test that needs gymnasium (see validation §6) |
-| Variant image, x86_64, no RL, `--network none` | 396 passed, 1 failed (gymnasium not installed), 1 skipped (needs a git checkout) |
+| Variant image of the final commit, x86_64, no RL, `--network none` | 408 passed, 1 failed and 1 collection error (both need gymnasium, not installed in this variant), 1 skipped (needs a git checkout) |
 | Pre-fix reproductions | 12/16 outage tests fail on `c99c4d0`; partial-fill cost $518.00 vs $530.00 |
 
 ### 15.4 Rejected and unverified hypotheses

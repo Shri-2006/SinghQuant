@@ -131,6 +131,9 @@ Tests: 406 passed.
   market-data outage, and storage outages were never closed. Both are fixed.
 - **Documents:** `ENGINEERING_AUDIT.md` §15, `FOURTH_PASS_VALIDATION.md`
   (16 sections), and the `docs/DEPLOYMENT.md` operating notes.
+- **Final variant image (x86_64, no RL), `--network none`:** 408 passed,
+  1 failed and 1 collection error (both need gymnasium), 1 skipped (needs a
+  git checkout). The dec18 simulation passes inside the image.
 
 Tests: **418 passed, 0 skipped, 0 deselected.**
 

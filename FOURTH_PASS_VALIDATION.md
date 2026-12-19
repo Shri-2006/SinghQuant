@@ -233,16 +233,18 @@ Commits on the branch (all pushed), in order:
 
 1. `2d66e0e` Survive network outages without watchdog loops; fix partial-fill
    accounting.
-2. Rate-limit and time out market data; manual order release; quiet optional
-   services.
-3. Gate model publication on complete training data; Dec 18 sizing fixture.
-4. setup.sh works in uv venvs; keep env files out of images; show
+2. `2059b7b` Rate-limit and time out market data; manual order release; quiet
+   optional services.
+3. `c2bc0f4` Gate model publication on complete training data; Dec 18 sizing
+   fixture.
+4. `c56d98f` setup.sh works in uv venvs; keep env files out of images; show
    DEGRADED/FAULT.
 5. `22c507d` setup.sh: non-RL pinned install no longer needs the torch wheel
    index.
 6. `617b956` Adversarial scenario tests, outage simulation CLI, steady
    DEGRADED status.
-7. Documentation (this report, audit §15, deployment notes, progress log).
+7. `c91a2de` and later: documentation (this report, audit §15, deployment
+   notes, progress log).
 
 New modules:
 

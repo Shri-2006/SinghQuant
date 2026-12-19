@@ -36,7 +36,8 @@ READONLY = os.getenv("SINGHQUANT_DB_READONLY", "") == "1"
 # Bumped whenever _migrate changes the schema. Stored in PRAGMA user_version and
 # written in the SAME transaction as the migration, so it is only ever set
 # when every change was applied. 0 = any database older than Phase 2.
-SCHEMA_VERSION = 1
+# 2: fill_disputes and fill_dispute_evidence (owner policy P-8). Additive only.
+SCHEMA_VERSION = 2
 
 
 class SchemaTooNew(RuntimeError):
@@ -196,6 +197,57 @@ def _migrate(conn):
         conn.execute('ALTER TABLE heartbeat ADD COLUMN ready INTEGER')
     if 'degraded_reason' not in hb_cols:
         conn.execute('ALTER TABLE heartbeat ADD COLUMN degraded_reason TEXT')
+    # Owner policy P-8 (schema 2): a broker fill report that contradicts the ledger
+    # opens a DISPUTE. The dispute row keeps the evidence that opened it unchanged;
+    # every later observation (report, not-found, failed lookup, operator) is
+    # appended to fill_dispute_evidence. A dispute ends only by a booking from a
+    # consistent broker report (resolved_auto) or by an operator's audited
+    # resolution (resolved_manual). Rows are never deleted.
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS fill_disputes (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id         INTEGER NOT NULL,
+            strategy         TEXT NOT NULL,
+            symbol           TEXT NOT NULL,
+            side             TEXT NOT NULL,
+            requested_qty    REAL,
+            opened_at        TEXT NOT NULL,
+            reason           TEXT NOT NULL,
+            booked_qty       REAL NOT NULL,
+            booked_avg       REAL,
+            broker_status    TEXT,
+            broker_qty       REAL,
+            broker_avg       REAL,
+            state            TEXT NOT NULL DEFAULT 'open',
+            resolved_at      TEXT,
+            resolution       TEXT,
+            resolved_by      TEXT,
+            resolution_note  TEXT,
+            final_status     TEXT,
+            final_qty        REAL,
+            final_avg        REAL,
+            qty_adjustment   REAL,
+            cash_adjustment  REAL,
+            realized_adjustment REAL
+        )
+    ''')
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_fill_disputes_one_open ON fill_disputes(order_id) "
+                 "WHERE state = 'open'")
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS fill_dispute_evidence (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            dispute_id       INTEGER NOT NULL REFERENCES fill_disputes(id),
+            observed_at      TEXT NOT NULL,
+            last_seen_at     TEXT NOT NULL,
+            times_seen       INTEGER NOT NULL DEFAULT 1,
+            source           TEXT NOT NULL,
+            broker_status    TEXT,
+            broker_qty       REAL,
+            broker_avg       REAL,
+            detail           TEXT
+        )
+    ''')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_fill_dispute_evidence ON fill_dispute_evidence(dispute_id)')
     # Phase 2 I-4: every process start/stop, for persistent crash-loop detection.
     conn.execute('''
         CREATE TABLE IF NOT EXISTS process_runs (

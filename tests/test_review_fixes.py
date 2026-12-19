@@ -204,8 +204,13 @@ def test_immediate_path_books_nothing_from_an_untrustworthy_report(db_path, monk
     assert [o["status"] for o in ex.unverified_orders("stable", db_path)] == [ex.INCONSISTENT_FILL]
 
 
-def test_a_quarantined_fill_cannot_be_released_while_the_broker_shows_an_unbooked_fill(db_path, monkeypatch):
-    """Policy P-8: releasing would lose the fill; only a release matching what is booked passes."""
+def test_a_disputed_fill_can_never_be_released_whatever_quantity_is_given(db_path, monkeypatch):
+    """
+    Owner policy P-8 (decided after 4284799): a release never clears a disputed
+    fill, not even one matching the booked quantity. Only the audited
+    resolution (tests/test_p8_fill_disputes.py) or consistent broker evidence can.
+    The earlier default let a release matching the booked quantity (0) through.
+    """
     api = FakeAlpaca(prices={"SPY": 100})
     submit = api.submit_order
 
@@ -216,13 +221,10 @@ def test_a_quarantined_fill_cannot_be_released_while_the_broker_shows_an_unbooke
     monkeypatch.setattr(api, "submit_order", reply)
     ex.submit_and_track(api, "stable", "SPY", "buy", 5, 100, "x", wait=False, db_path=db_path)
     row = ex.unverified_orders("stable", db_path)[0]
-    for broker_shows in (5, 50):
-        with pytest.raises(ValueError, match="releasing would lose"):
+    for broker_shows in (0, 5, 50):
+        with pytest.raises(ValueError, match="open fill dispute"):
             portfolio.release_order_manually(row["id"], broker_shows, db_path=db_path)
     assert [o["status"] for o in ex.unverified_orders("stable", db_path)] == [ex.INCONSISTENT_FILL]
-    # An operator who sees nothing filled at the broker can release it (fourth-pass F-07).
-    assert portfolio.release_order_manually(row["id"], 0, db_path=db_path)["status"] == ex.INCONSISTENT_FILL
-    assert ex.unverified_orders("stable", db_path) == []
 
 
 def test_partial_sells_book_each_increment_and_an_oversized_one_is_quarantined(db_path):

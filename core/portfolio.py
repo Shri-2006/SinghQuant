@@ -34,6 +34,14 @@ from core.logger import db_connection, utc_now_iso, is_readonly
 EVENT_FILL = "FILL"
 EVENT_ADOPT = "ADOPT"
 EVENT_WRITE_OFF_DRIFT = "WRITE_OFF_DRIFT"
+EVENT_DISPUTE_RESOLUTION = "DISPUTE_RESOLUTION"   # owner policy P-8: an operator's audited correction
+
+# Owner policy P-8: the local order status of a DISPUTED fill (the broker's report
+# contradicts what is booked). Open, so it keeps its budget reservation and, through
+# execution.UNVERIFIED_LOCAL_STATUSES, blocks every new entry of its strategy.
+DISPUTED_STATUS = "inconsistent_fill"
+# Broker statuses after which an order can never fill again.
+BROKER_FINAL_STATUSES = ("filled", "canceled", "cancelled", "expired", "rejected")
 
 
 def _now():
@@ -342,6 +350,15 @@ def apply_fill(strategy, symbol, side, filled_qty, fill_price, db_path=None, ord
             conn.execute('''UPDATE orders SET status = ?, filled_qty = ?, filled_avg_price = COALESCE(?, filled_avg_price),
                             broker_order_id = COALESCE(broker_order_id, ?), updated_at = ? WHERE id = ?''',
                          (ostatus, float(ofq), ofp, broker_order_id, now, oid))
+            if cur_status == DISPUTED_STATUS:
+                # Owner policy P-8: this booking comes from a broker report that is
+                # consistent in itself and with what was booked before; afterwards the
+                # booked quantity and cost equal the broker's. The dispute ends here,
+                # in the same transaction, with the report as its final evidence.
+                _close_dispute(conn, oid, "resolved_auto", "booked from a consistent broker report", None, None,
+                               ostatus, float(ofq), ofp, now,
+                               evidence=dict(source="broker_report", broker_status=ostatus, broker_qty=float(ofq),
+                                             broker_avg=ofp, detail="consistent report; fill booked"))
         row = conn.execute('SELECT qty, avg_entry_price, opened_at FROM positions WHERE strategy = ? AND symbol = ?',
                            (strategy, symbol)).fetchone()
         qty, avg, opened_at = (float(row[0]), float(row[1]), row[2]) if row else (0.0, 0.0, None)
@@ -630,12 +647,13 @@ class OrderConflict(Exception):
     """
 
 
-def _check_order_conflicts(conn, strategy, symbol, exclusive_symbol, blocking_statuses):
+def _check_order_conflicts(conn, strategy, symbol, exclusive_symbol, blocking_statuses, exempt_ids=()):
     placeholders = ",".join("?" for _ in TERMINAL_ORDER_STATUSES)
     if exclusive_symbol:
-        row = conn.execute(f'''SELECT id, side, status FROM orders WHERE strategy = ? AND symbol = ?
-                                AND LOWER(status) NOT IN ({placeholders}) LIMIT 1''',
-                           (strategy, symbol, *TERMINAL_ORDER_STATUSES)).fetchone()
+        rows = conn.execute(f'''SELECT id, side, status FROM orders WHERE strategy = ? AND symbol = ?
+                                 AND LOWER(status) NOT IN ({placeholders})''',
+                            (strategy, symbol, *TERMINAL_ORDER_STATUSES)).fetchall()
+        row = next((r for r in rows if r[0] not in exempt_ids), None)
         if row is not None:
             raise OrderConflict(f"{strategy} already has an open {symbol} {row[1]} order (row {row[0]}, {row[2]})")
     if blocking_statuses:
@@ -700,7 +718,7 @@ def reserve_sell_order(strategy, symbol, qty, signal_price, reason=None, client_
     now = utc_now_iso()
     with db_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        _check_order_conflicts(conn, strategy, symbol, True, ())
+        _check_order_conflicts(conn, strategy, symbol, True, (), exempt_ids=_settled_disputed_buy_ids(conn, strategy, symbol))
         row = conn.execute('SELECT qty FROM positions WHERE strategy = ? AND symbol = ?', (strategy, symbol)).fetchone()
         owned = float(row[0]) if row else 0.0
         if qty > owned * (1 + 1e-6) + 1e-9:
@@ -726,6 +744,8 @@ def update_order(order_row_id, status, filled_qty=None, filled_avg_price=None, b
         unless the row still holds what the caller read (compare-and-set), so
         a decision computed from an outdated row never overwrites a newer one.
     """
+    if str(status).lower() == DISPUTED_STATUS:
+        raise ValueError("an order is disputed only through mark_disputed(), which records the evidence (P-8)")
     with db_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute('SELECT status, filled_qty FROM orders WHERE id = ?', (order_row_id,)).fetchone()
@@ -733,6 +753,11 @@ def update_order(order_row_id, status, filled_qty=None, filled_avg_price=None, b
             return False
         cur_status, cur_filled = str(row[0] or "").lower(), float(row[1] or 0.0)
         if cur_status in TERMINAL_ORDER_STATUSES:
+            return False
+        if cur_status == DISPUTED_STATUS:
+            # Owner policy P-8: a dispute ends only through a consistent booking,
+            # resolve_dispute_consistent() or resolve_fill_dispute(). A failed lookup,
+            # a not-found answer or a report without a price must never erase it.
             return False
         if expected_status is not None and cur_status != str(expected_status).lower():
             return False
@@ -757,6 +782,411 @@ def order_state(order_row_id, db_path=None):
     if row is None:
         return None
     return str(row[0] or ""), float(row[1] or 0.0), (None if row[2] is None else float(row[2]))
+
+
+# ---------------------------------------------------------------------------
+# Fill disputes (owner policy P-8)
+#
+# A broker fill report that contradicts what is booked (no readable quantity,
+# an overfill, a fill that cannot be booked, a final report revising the cost
+# of booked shares, ...) puts the order in DISPUTED_STATUS and opens ONE dispute
+# row. The order stays open: it keeps its budget reservation and blocks every
+# new entry of its strategy. The dispute row keeps the evidence that opened it;
+# every later observation is appended to fill_dispute_evidence (a repeat of
+# the previous observation only bumps its count). A dispute ends in exactly
+# two ways, each in one transaction with the order and ledger changes:
+#   * resolved_auto: a broker report that is consistent and agrees with the
+#     booked quantity and average (resolve_dispute_consistent), or adds
+#     quantity that books cleanly (apply_fill);
+#   * resolved_manual: an operator's audited resolution (resolve_fill_dispute).
+# A failed lookup, a not-found answer or a report without a price never ends
+# it, and update_order() / release_order_manually() refuse disputed rows.
+# ---------------------------------------------------------------------------
+
+def _open_dispute(conn, order_row_id):
+    return conn.execute("SELECT id, reason FROM fill_disputes WHERE order_id = ? AND state = 'open'",
+                        (order_row_id,)).fetchone()
+
+
+def _num(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _same(a, b, rel=1e-9):
+    if a is None or b is None:
+        return a is None and b is None
+    return abs(a - b) <= rel * max(1.0, abs(a), abs(b))
+
+
+def _add_evidence(conn, dispute_id, evidence, now):
+    """Appends an observation; a repeat of the latest one only bumps its count. Returns True if new."""
+    ev = dict(evidence or {})
+    source = str(ev.get("source") or "unknown")
+    bstatus = None if ev.get("broker_status") is None else str(ev["broker_status"]).lower()
+    bqty, bavg = _num(ev.get("broker_qty")), _num(ev.get("broker_avg"))
+    detail = ev.get("detail")
+    last = conn.execute("""SELECT id, source, broker_status, broker_qty, broker_avg FROM fill_dispute_evidence
+                           WHERE dispute_id = ? ORDER BY id DESC LIMIT 1""", (dispute_id,)).fetchone()
+    if last is not None and last[1] == source and last[2] == bstatus and _same(last[3], bqty) \
+            and _same(last[4], bavg):
+        conn.execute("UPDATE fill_dispute_evidence SET last_seen_at = ?, times_seen = times_seen + 1 WHERE id = ?",
+                     (now, last[0]))
+        return False
+    conn.execute("""INSERT INTO fill_dispute_evidence (dispute_id, observed_at, last_seen_at, times_seen, source,
+                                                       broker_status, broker_qty, broker_avg, detail)
+                    VALUES (?,?,?,1,?,?,?,?,?)""", (dispute_id, now, now, source, bstatus, bqty, bavg, detail))
+    return True
+
+
+def _insert_dispute(conn, order, reason, evidence, now):
+    ev = dict(evidence or {})
+    cur = conn.execute("""INSERT INTO fill_disputes (order_id, strategy, symbol, side, requested_qty, opened_at, reason,
+                                                     booked_qty, booked_avg, broker_status, broker_qty, broker_avg)
+                          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       (order["id"], order["strategy"], order["symbol"], order["side"], order["requested_qty"], now,
+                        reason, float(order["filled_qty"] or 0.0), _num(order["filled_avg_price"]),
+                        None if ev.get("broker_status") is None else str(ev["broker_status"]).lower(),
+                        _num(ev.get("broker_qty")), _num(ev.get("broker_avg"))))
+    return cur.lastrowid
+
+
+def _close_dispute(conn, order_row_id, state, resolution, resolved_by, note, final_status, final_qty, final_avg, now,
+                   evidence=None, qty_adjustment=0.0, cash_adjustment=0.0, realized_adjustment=0.0):
+    row = _open_dispute(conn, order_row_id)
+    if row is None:
+        return None
+    if evidence is not None:
+        _add_evidence(conn, row[0], evidence, now)
+    conn.execute("""UPDATE fill_disputes SET state = ?, resolved_at = ?, resolution = ?, resolved_by = ?,
+                        resolution_note = ?, final_status = ?, final_qty = ?, final_avg = ?, qty_adjustment = ?,
+                        cash_adjustment = ?, realized_adjustment = ? WHERE id = ?""",
+                 (state, now, resolution, resolved_by, note, final_status, final_qty, final_avg,
+                  float(qty_adjustment), float(cash_adjustment), float(realized_adjustment), row[0]))
+    return row[0]
+
+
+_ORDER_KEYS = ("id", "strategy", "symbol", "side", "requested_qty", "status", "filled_qty", "filled_avg_price",
+               "broker_order_id", "client_order_id", "submitted_at")
+
+
+def _order_row(conn, order_row_id):
+    row = conn.execute(f"SELECT {', '.join(_ORDER_KEYS)} FROM orders WHERE id = ?", (order_row_id,)).fetchone()
+    return None if row is None else dict(zip(_ORDER_KEYS, row))
+
+
+def mark_disputed(order_row_id, reason, evidence, broker_order_id=None, expected_status=None,
+                  expected_filled_qty=None, db_path=None):
+    """
+    Puts an open order into DISPUTED_STATUS and opens its dispute, or, when it is
+    already disputed, appends `evidence` to the open dispute. One transaction.
+    Compare-and-set like update_order. A terminal row is never touched.
+
+    evidence: dict(source="broker_report" | "not_found" | "lookup_failed",
+                   broker_status, broker_qty, broker_avg, detail).
+
+    Returns None if nothing was written (row missing, terminal or changed),
+    otherwise dict(dispute_id, opened, new_evidence, entered): `entered` is
+    True when the order has just entered the disputed state.
+    """
+    now = utc_now_iso()
+    with db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        order = _order_row(conn, order_row_id)
+        if order is None:
+            return None
+        cur_status = str(order["status"] or "").lower()
+        if cur_status in TERMINAL_ORDER_STATUSES:
+            return None
+        if expected_status is not None and cur_status != str(expected_status).lower():
+            return None
+        cur_filled = float(order["filled_qty"] or 0.0)
+        if expected_filled_qty is not None and \
+                abs(cur_filled - float(expected_filled_qty)) > 1e-9 * max(1.0, abs(cur_filled)):
+            return None
+        entered = cur_status != DISPUTED_STATUS
+        conn.execute("""UPDATE orders SET status = ?, broker_order_id = COALESCE(broker_order_id, ?), updated_at = ?
+                        WHERE id = ?""", (DISPUTED_STATUS, broker_order_id, now, order_row_id))
+        row = _open_dispute(conn, order_row_id)
+        opened = row is None
+        if opened:
+            why = reason if entered else f"{reason} (dispute record created for an order already marked " \
+                                         f"{DISPUTED_STATUS} without one)"
+            dispute_id = _insert_dispute(conn, order, why or "fill dispute", evidence, now)
+        else:
+            dispute_id = row[0]
+        new_evidence = _add_evidence(conn, dispute_id, evidence, now)
+        return dict(dispute_id=dispute_id, opened=opened, new_evidence=new_evidence, entered=entered)
+
+
+def resolve_dispute_consistent(order_row_id, broker_status, evidence, broker_order_id=None, expected_filled_qty=None,
+                               db_path=None):
+    """
+    Automatic end of a dispute (owner policy P-8): the broker's report is
+    consistent and agrees with what is booked (same quantity and, if anything is
+    booked, the same average). Nothing is booked: the ledger already holds these
+    figures. The order takes the broker's status and the dispute is closed as
+    resolved_auto, in one transaction. Returns the dispute id (0 when the row
+    had no dispute record), or None when the row is not (or no longer) disputed
+    with the expected quantity.
+    """
+    now = utc_now_iso()
+    with db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        order = _order_row(conn, order_row_id)
+        if order is None or str(order["status"] or "").lower() != DISPUTED_STATUS:
+            return None
+        booked = float(order["filled_qty"] or 0.0)
+        if expected_filled_qty is not None and \
+                abs(booked - float(expected_filled_qty)) > 1e-9 * max(1.0, abs(booked)):
+            return None
+        conn.execute("""UPDATE orders SET status = ?, broker_order_id = COALESCE(broker_order_id, ?), updated_at = ?
+                        WHERE id = ?""", (str(broker_status).lower(), broker_order_id, now, order_row_id))
+        did = _close_dispute(conn, order_row_id, "resolved_auto", "broker report agrees with the booked fill",
+                             None, None, str(broker_status).lower(), booked, _num(order["filled_avg_price"]), now,
+                             evidence=evidence)
+        return 0 if did is None else did
+
+
+def _settled_disputed_buy_ids(conn, strategy, symbol):
+    """
+    Ids of this strategy's disputed BUY orders for `symbol` that can no longer
+    fill: some recorded broker evidence shows a final status, or the broker has
+    no such order. A protective exit may sell the BOOKED shares while such a
+    dispute is open (owner policy P-8): the dispute is about cost or unbooked
+    shares, never about shares the ledger holds. A disputed SELL, or a disputed
+    buy that may still be working at the broker, keeps blocking.
+    """
+    marks = ",".join("?" for _ in BROKER_FINAL_STATUSES)
+    rows = conn.execute(f"""SELECT DISTINCT o.id FROM orders o
+                            JOIN fill_disputes d ON d.order_id = o.id AND d.state = 'open'
+                            JOIN fill_dispute_evidence e ON e.dispute_id = d.id
+                            WHERE o.strategy = ? AND o.symbol = ? AND o.side = 'buy' AND LOWER(o.status) = ?
+                              AND (e.source = 'not_found' OR (e.source = 'broker_report'
+                                                              AND e.broker_status IN ({marks})))""",
+                        (strategy, symbol, DISPUTED_STATUS, *BROKER_FINAL_STATUSES)).fetchall()
+    return {r[0] for r in rows}
+
+
+def exit_exempt_order_ids(strategy, symbol, db_path=None):
+    with db_connection(db_path) as conn:
+        return _settled_disputed_buy_ids(conn, strategy, symbol)
+
+
+_DISPUTE_KEYS = ("id", "order_id", "strategy", "symbol", "side", "requested_qty", "opened_at", "reason", "booked_qty",
+                 "booked_avg", "broker_status", "broker_qty", "broker_avg", "state", "resolved_at", "resolution",
+                 "resolved_by", "resolution_note", "final_status", "final_qty", "final_avg", "qty_adjustment",
+                 "cash_adjustment", "realized_adjustment")
+_EVIDENCE_KEYS = ("id", "observed_at", "last_seen_at", "times_seen", "source", "broker_status", "broker_qty",
+                  "broker_avg", "detail")
+
+
+def fill_disputes(strategy=None, order_row_id=None, include_resolved=False, db_path=None):
+    """Disputes (newest first) with their evidence, oldest observation first."""
+    where, args = [], []
+    if strategy is not None:
+        where.append("strategy = ?"); args.append(strategy)
+    if order_row_id is not None:
+        where.append("order_id = ?"); args.append(order_row_id)
+    if not include_resolved:
+        where.append("state = 'open'")
+    sql = f"SELECT {', '.join(_DISPUTE_KEYS)} FROM fill_disputes"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    with db_connection(db_path) as conn:
+        out = [dict(zip(_DISPUTE_KEYS, r)) for r in conn.execute(sql + " ORDER BY id DESC", args).fetchall()]
+        for d in out:
+            d["evidence"] = [dict(zip(_EVIDENCE_KEYS, r)) for r in conn.execute(
+                f"SELECT {', '.join(_EVIDENCE_KEYS)} FROM fill_dispute_evidence WHERE dispute_id = ? ORDER BY id",
+                (d["id"],)).fetchall()]
+    return out
+
+
+DISPUTE_RESOLUTION_STATUSES = ("filled", "canceled", "expired", "rejected")
+
+
+def _resolution_plan(conn, order_row_id, broker_status, broker_filled_qty, broker_avg_price, allow_evidence_mismatch):
+    """
+    What resolve_fill_dispute would change, computed from the rows as they are
+    now. Raises ValueError (nothing to do or not allowed) with the reason.
+    """
+    order = _order_row(conn, order_row_id)
+    if order is None:
+        raise ValueError(f"no order with id {order_row_id}")
+    if str(order["status"] or "").lower() != DISPUTED_STATUS:
+        raise ValueError(f"order {order_row_id} is not disputed (status {order['status']}); nothing to resolve")
+    status = str(broker_status or "").lower().replace("cancelled", "canceled")
+    if status not in DISPUTE_RESOLUTION_STATUSES:
+        raise ValueError(f"broker status must be the order's FINAL status at the broker, one of "
+                         f"{', '.join(DISPUTE_RESOLUTION_STATUSES)}; an order still working at the broker cannot be "
+                         "resolved by hand: wait for it to end, or cancel it at the broker first")
+    q, req = _num(broker_filled_qty), float(order["requested_qty"] or 0.0)
+    if q is None or q < 0:
+        raise ValueError("broker filled quantity must be a finite number >= 0")
+    tol = 1e-9 * max(1.0, req)
+    if q > req * (1 + 1e-6) + 1e-9:
+        raise ValueError(f"broker filled quantity {q} exceeds the {req} requested; re-check the broker's fills")
+    if status == "filled" and abs(q - req) > max(tol, req * 1e-6):
+        raise ValueError(f"a 'filled' order filled all {req} requested, not {q}; use canceled or expired for a "
+                         "partial fill")
+    if status == "rejected" and q > tol:
+        raise ValueError("a rejected order filled nothing; give 0 or the correct final status")
+    if q <= tol:
+        q, p = 0.0, None
+    else:
+        p = _num(broker_avg_price)
+        if p is None or p <= 0:
+            raise ValueError("the broker's average fill price (a finite number > 0) is required when shares filled")
+    booked, booked_avg = float(order["filled_qty"] or 0.0), _num(order["filled_avg_price"])
+    if booked > tol and (booked_avg is None or booked_avg <= 0):
+        raise ValueError(f"order {order_row_id} has {booked} booked without a booked price; resolve it with the owner")
+    if q < booked - tol:
+        raise ValueError(f"the broker shows {q} filled but {booked} is booked: this procedure never un-books shares. "
+                         "Check the broker again; a real shortfall is a position discrepancy "
+                         "(tools/reconcile_position.py), not a fill correction")
+    if abs(q - booked) <= tol:
+        q = booked
+    dispute = _open_dispute(conn, order_row_id)
+    recorded = None
+    if dispute is not None:
+        recorded = conn.execute("""SELECT broker_status, broker_qty, broker_avg, observed_at FROM fill_dispute_evidence
+                                   WHERE dispute_id = ? AND source = 'broker_report' AND broker_qty IS NOT NULL
+                                   ORDER BY id DESC LIMIT 1""", (dispute[0],)).fetchone()
+    mismatch = False
+    if recorded is not None:
+        r_qty, r_avg = float(recorded[1]), _num(recorded[2])
+        mismatch = abs(r_qty - q) > tol or (q > 0 and r_avg is not None and abs(r_avg - p) > 1e-6 * r_avg)
+        if mismatch and not allow_evidence_mismatch:
+            raise ValueError(f"your figures ({q} @ {p}) differ from the broker's last recorded report "
+                             f"({recorded[0]}, {r_qty} @ {r_avg}, {recorded[3]}). Re-check the broker's fills; if "
+                             "the broker has corrected them since, repeat with --evidence-differs and say so in --note")
+    dq = q - booked
+    cost_now = q * p if q > 0 else 0.0
+    cost_booked = booked * booked_avg if booked > 0 else 0.0
+    dc = cost_now - cost_booked
+    strategy, symbol, side = order["strategy"], order["symbol"], str(order["side"]).lower()
+    pos = conn.execute('SELECT qty, avg_entry_price FROM positions WHERE strategy = ? AND symbol = ?',
+                       (strategy, symbol)).fetchone()
+    held, avg_entry = (float(pos[0]), float(pos[1])) if pos else (0.0, 0.0)
+    realized_adj = 0.0
+    if side == "buy":
+        cash_delta = -dc
+        qty_delta = dq
+        new_qty = held + dq
+        if new_qty > 1e-9:
+            new_avg = (held * avg_entry + dc) / new_qty
+            if not (math.isfinite(new_avg) and new_avg > 0):
+                raise ValueError(f"the correction of {dc:+.2f} exceeds the cost of the {new_qty} {symbol} still "
+                                 "held; resolve it with the owner")
+        else:
+            # Nothing held any more: the cost correction of shares already sold is realized.
+            new_qty, new_avg, realized_adj = 0.0, None, -dc
+    elif side == "sell":
+        if dq > held * (1 + 1e-6) + 1e-9:
+            raise ValueError(f"the broker shows {dq} more {symbol} sold than booked, but the ledger holds only "
+                             f"{held}: resolve the position first (tools/reconcile_position.py)")
+        dq = min(dq, held)
+        cash_delta = dc
+        qty_delta = -dq
+        new_qty = held - dq
+        new_qty = 0.0 if new_qty <= 1e-9 else new_qty
+        new_avg = avg_entry if new_qty > 0 else None
+        realized_adj = dc - dq * avg_entry
+    else:
+        raise ValueError(f"unknown side {side!r}")
+    return dict(order_id=order["id"], dispute_id=None if dispute is None else dispute[0],
+                dispute_reason=None if dispute is None else dispute[1], strategy=strategy, symbol=symbol, side=side,
+                requested_qty=req, broker_order_id=order["broker_order_id"], booked_qty=booked, booked_avg=booked_avg,
+                final_status=status, final_qty=q, final_avg=p, qty_adjustment=qty_delta, cash_adjustment=cash_delta,
+                realized_adjustment=realized_adj, position_before=(held, avg_entry), position_after=(new_qty, new_avg),
+                recorded_evidence=None if recorded is None else dict(broker_status=recorded[0], broker_qty=recorded[1],
+                                                                     broker_avg=recorded[2], observed_at=recorded[3]),
+                evidence_mismatch=mismatch)
+
+
+def plan_fill_dispute_resolution(order_row_id, broker_status, broker_filled_qty, broker_avg_price,
+                                 allow_evidence_mismatch=False, db_path=None):
+    """Dry run of resolve_fill_dispute: the changes it would make. Writes nothing."""
+    with db_connection(db_path) as conn:
+        return _resolution_plan(conn, order_row_id, broker_status, broker_filled_qty, broker_avg_price,
+                                allow_evidence_mismatch)
+
+
+def resolve_fill_dispute(order_row_id, broker_status, broker_filled_qty, broker_avg_price, operator, note,
+                         allow_evidence_mismatch=False, db_path=None):
+    """
+    HUMAN-INITIATED, audited resolution of a disputed fill (owner policy P-8,
+    tools/reconcile_order.py resolve). The operator states the order's FINAL
+    figures as the broker's own fill record shows them. In ONE transaction:
+      * the order takes that status, quantity and average (compare-and-set on
+        the disputed row: a concurrent automatic resolution wins, this refuses);
+      * the ledger books exactly the difference: unbooked shares and the cost
+        (or proceeds) correction of booked ones; cash changes by the exact
+        dollar difference. For a buy the correction goes into the cost basis of
+        what is still held, or is realized if nothing is held any more; for a
+        sell it is realized. Never a write-off: the result equals the broker;
+      * a DISPUTE_RESOLUTION ledger event, an "operator" evidence row and the
+        dispute's resolution (who, why, before and after) are written. The
+        evidence that opened the dispute is kept unchanged.
+    Refused: no open dispute, a non-final status, fewer shares than booked,
+    figures that differ from the last recorded broker report (unless
+    `allow_evidence_mismatch`), a sell beyond the ledger. Returns the plan.
+    """
+    operator, note = str(operator or "").strip(), str(note or "").strip()
+    if not operator or not note:
+        raise ValueError("an operator name and a note (what was checked at the broker) are required")
+    now = utc_now_iso()
+    with db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        plan = _resolution_plan(conn, order_row_id, broker_status, broker_filled_qty, broker_avg_price,
+                                allow_evidence_mismatch)
+        order = _order_row(conn, order_row_id)
+        if plan["dispute_id"] is None:      # a disputed row from before schema 2: give it its record first
+            plan["dispute_id"] = _insert_dispute(conn, order, "dispute record created at manual resolution "
+                                                              "(none existed)", None, now)
+        cur = conn.execute("""UPDATE orders SET status = ?, filled_qty = ?, filled_avg_price = COALESCE(?, filled_avg_price),
+                                  updated_at = ? WHERE id = ? AND LOWER(status) = ? AND ABS(filled_qty - ?) <= ?""",
+                           (plan["final_status"], plan["final_qty"], plan["final_avg"], now, order_row_id,
+                            DISPUTED_STATUS, plan["booked_qty"], 1e-9 * max(1.0, plan["booked_qty"])))
+        if cur.rowcount != 1:
+            raise FillAlreadyApplied(f"order {order_row_id} changed while it was being resolved")
+        strategy, symbol = plan["strategy"], plan["symbol"]
+        held, avg_before = plan["position_before"]
+        new_qty, new_avg = plan["position_after"]
+        if new_qty > 0 and held > 0:
+            conn.execute("""UPDATE positions SET qty = ?, avg_entry_price = ?, updated_at = ?,
+                                discrepancy_qty = CASE WHEN discrepancy_qty IS NOT NULL AND discrepancy_qty > ?
+                                                       THEN ? ELSE discrepancy_qty END
+                            WHERE strategy = ? AND symbol = ?""",
+                         (new_qty, new_avg, now, new_qty, new_qty, strategy, symbol))
+        elif new_qty > 0:
+            conn.execute('INSERT INTO positions (strategy, symbol, qty, avg_entry_price, opened_at, updated_at) '
+                         'VALUES (?,?,?,?,?,?)', (strategy, symbol, new_qty, new_avg, now, now))
+        elif held > 0:
+            conn.execute('DELETE FROM positions WHERE strategy = ? AND symbol = ?', (strategy, symbol))
+        ensure_row = conn.execute('SELECT cash_budget FROM strategy_state WHERE strategy = ?', (strategy,)).fetchone()
+        if ensure_row is None:
+            raise ValueError(f"no strategy_state row for {strategy}")
+        conn.execute('UPDATE strategy_state SET cash_budget = ?, updated_at = ? WHERE strategy = ?',
+                     (float(ensure_row[0]) + plan["cash_adjustment"], now, strategy))
+        reason = (f"fill dispute #{plan['dispute_id']} resolved by {operator}: booked {plan['booked_qty']} @ "
+                  f"{plan['booked_avg']}, broker {plan['final_status']} {plan['final_qty']} @ {plan['final_avg']}; "
+                  f"{note}")
+        _insert_event(conn, strategy, symbol, EVENT_DISPUTE_RESOLUTION, plan["qty_adjustment"], plan["cash_adjustment"],
+                      plan["final_avg"], avg_before, held, new_qty, reason, plan["broker_order_id"],
+                      extra=f"dispute={plan['dispute_id']} order={order_row_id} "
+                            f"realized={plan['realized_adjustment']:.6f} evidence_mismatch={plan['evidence_mismatch']}")
+        _close_dispute(conn, order_row_id, "resolved_manual", "broker figures accepted by the operator", operator, note,
+                       plan["final_status"], plan["final_qty"], plan["final_avg"], now,
+                       evidence=dict(source="operator", broker_status=plan["final_status"],
+                                     broker_qty=plan["final_qty"], broker_avg=plan["final_avg"],
+                                     detail=f"{operator}: {note}"),
+                       qty_adjustment=plan["qty_adjustment"], cash_adjustment=plan["cash_adjustment"],
+                       realized_adjustment=plan["realized_adjustment"])
+    return plan
 
 
 def release_order_manually(order_row_id, broker_filled_qty, db_path=None):
@@ -788,6 +1218,14 @@ def release_order_manually(order_row_id, broker_filled_qty, db_path=None):
         order = dict(zip(keys, row))
         if not is_open_status(order["status"]):
             raise ValueError(f"order {order_row_id} is already terminal ({order['status']}); nothing to release")
+        dispute = _open_dispute(conn, order_row_id)
+        if str(order["status"]).lower() == DISPUTED_STATUS or dispute is not None:
+            # Owner policy P-8: matching quantities do not settle a disputed fill: its
+            # price or booked cost may still be wrong. Only the audited resolution can.
+            raise ValueError(f"order {order_row_id} has an open fill dispute"
+                             f"{f' (#{dispute[0]}: {dispute[1]})' if dispute else ''}; a release cannot clear it. "
+                             "Check the broker's fills, then use `python -m tools.reconcile_order resolve` "
+                             "(docs/DEPLOYMENT.md, 'Resolving a disputed fill').")
         booked = float(order["filled_qty"] or 0.0)
         if abs(booked - seen) > 1e-9 * max(1.0, booked):
             raise ValueError(f"order {order_row_id}: broker shows {seen} filled but {booked} is booked locally; "

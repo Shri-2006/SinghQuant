@@ -17,7 +17,7 @@ import threading
 
 import pytest
 
-from core.logger import init_db
+from core.logger import init_db, SCHEMA_VERSION
 from core.storage import storage_problems
 from tools import db_maintenance as dbm
 
@@ -138,7 +138,7 @@ def test_check_command_never_writes(tmp_path):
     r = subprocess.run([sys.executable, "-m", "tools.db_maintenance", "check"], cwd=ROOT, env=env,
                        capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "quick_check   ok" in r.stdout and "schema        1" in r.stdout
+    assert "quick_check   ok" in r.stdout and f"schema        {SCHEMA_VERSION} (code expects {SCHEMA_VERSION})" in r.stdout
     assert _sha(db) == digest
 
 
@@ -221,4 +221,4 @@ def test_cutover_import_recovers_the_old_containers_log_from_copies(tmp_path, ca
     assert _sha(old_db) == before_db and _sha(str(copied / "trades.db-wal")) == before_wal   # originals untouched
     assert dbm.main(["cutover-import", "--db", old_db, "--dest", dest]) == 2                  # refuses to overwrite
     init_db(dest)                                                                # the new stack migrates the import
-    assert sqlite3.connect(dest).execute("PRAGMA user_version").fetchone()[0] == 1
+    assert sqlite3.connect(dest).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION

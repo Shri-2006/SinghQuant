@@ -42,7 +42,7 @@ from core import portfolio
 from core.config import ORDER_FILL_TIMEOUT_SECONDS
 from core.logger import log_trade
 from core.ratelimit import ShutdownRequested
-from core.resilience import classify_exception
+from core.resilience import classify_exception, short_error
 
 # Single source of truth for final order states (remediation R-4): everything
 # else, including broker states this code has never seen, is treated as open.
@@ -62,7 +62,7 @@ MIN_SELL_NOTIONAL = 1.0          # Alpaca will not accept a fractional order bel
 UNRESOLVED_ORDER_ALERT_SECONDS = 3600
 ALPACA_POSITION_NOT_FOUND_CODE = 40410000
 ALPACA_NOT_FOUND_CODE = 40410000          # Alpaca uses the same code for "order not found"
-INCONSISTENT_FILL = "inconsistent_fill"   # local open status: broker fill data contradicts itself (F-11)
+INCONSISTENT_FILL = portfolio.DISPUTED_STATUS   # "inconsistent_fill": a disputed fill (F-11, R2, policy P-8)
 # Local open statuses meaning "this order's broker outcome, or its cash effect,
 # is not established". They are persisted on the order row, so they survive a
 # restart. While any order of a strategy is in one of them, that strategy opens
@@ -171,20 +171,44 @@ def _superseded(o, db_path):
     return cur
 
 
-def _quarantine(strategy, o, broker_id, why, db_path):
+def _evidence(border, detail=None, source="broker_report"):
+    """What the broker said, for the dispute record (owner policy P-8); raw values kept in the detail."""
+    if border is None:
+        return dict(source=source, detail=detail)
+    status, fq, fp = _order_fill_state(border)
+    raw = f"raw filled_qty={_attr(border, 'filled_qty', None)!r}, filled_avg_price={_attr(border, 'filled_avg_price', None)!r}"
+    return dict(source=source, broker_status=status, broker_qty=fq, broker_avg=fp,
+                detail=f"{detail}; {raw}" if detail else raw)
+
+
+def _quarantine(strategy, o, broker_id, why, db_path, border=None, evidence=None):
     """
-    Keeps order row `o` open as INCONSISTENT_FILL: nothing booked, reservation
-    kept, entries blocked (R1). Logged and journaled once, when the order enters
-    that state, so a report that stays wrong does not repeat every cycle.
+    Keeps order row `o` open as INCONSISTENT_FILL with an open dispute (owner
+    policy P-8): nothing booked, reservation kept, entries blocked (R1). The
+    first time, the dispute is opened with this report as its original
+    evidence, logged and journaled; afterwards each new observation is
+    appended to the dispute (repeats are counted, not repeated).
     """
-    if not portfolio.update_order(o["id"], INCONSISTENT_FILL, broker_order_id=broker_id, db_path=db_path, **_cas(o)):
+    done = portfolio.mark_disputed(o["id"], why, evidence or _evidence(border, why), broker_order_id=broker_id,
+                                   db_path=db_path, **_cas(o))
+    if done is None:
         return _superseded(o, db_path)
-    if str(o.get("status") or "").lower() != INCONSISTENT_FILL:
+    if done["opened"]:
         print(f"[execution] {strategy} order {o['id']} {o['symbol']}: {why}; nothing booked, order kept open "
-              f"as {INCONSISTENT_FILL} for reconciliation")
+              f"as {INCONSISTENT_FILL} (fill dispute #{done['dispute_id']}) for reconciliation")
         log_trade(strategy, o["symbol"], "RECONCILE", 0, o.get("requested_qty") or 0, pnl=None,
-                  order_id=broker_id, status=INCONSISTENT_FILL, reason=why, db_path=db_path)
+                  order_id=broker_id, status=INCONSISTENT_FILL, reason=f"fill dispute #{done['dispute_id']}: {why}",
+                  db_path=db_path)
+    elif done["new_evidence"]:
+        print(f"[execution] {strategy} order {o['id']} {o['symbol']}: fill dispute #{done['dispute_id']} still open: "
+              f"{why}")
     return INCONSISTENT_FILL, float(o.get("filled_qty") or 0.0), _finite_or_none(o.get("filled_avg_price"))
+
+
+def _dispute_resolved(strategy, o, broker_id, how, db_path):
+    print(f"[execution] {strategy} order {o['id']} {o['symbol']}: fill dispute resolved: {how}")
+    log_trade(strategy, o["symbol"], "RECONCILE", 0, o.get("requested_qty") or 0, pnl=None, order_id=broker_id,
+              status="dispute_resolved", reason=f"fill dispute resolved automatically: {how}", db_path=db_path)
 
 
 def _exc_status_code(exc):
@@ -409,14 +433,17 @@ def _apply_order_state(strategy, o, border, db_path):
     """
     status, fq, fp = _order_fill_state(border)
     broker_id = str(_attr(border, "id", "") or "") or o.get("broker_order_id")
+    disputed = str(o.get("status") or "").lower() == INCONSISTENT_FILL
     why = _fill_contradiction(status, fq, o.get("requested_qty"))
     if why:
-        return _quarantine(strategy, o, broker_id, why, db_path)
+        return _quarantine(strategy, o, broker_id, why, db_path, border)
     already = float(o.get("filled_qty") or 0.0)
     prev_avg = _finite_or_none(o.get("filled_avg_price"))
     delta = fq - already
     tol = 1e-9 * max(1.0, fq)
     if delta > tol:
+        if not fp and disputed:
+            return _quarantine(strategy, o, broker_id, f"report adds {delta} filled without a price", db_path, border)
         if not fp:
             # Filled quantity without a price cannot be booked. Keep the order in an
             # OPEN local state ("awaiting_fill_price") so the next reconcile retries;
@@ -428,7 +455,7 @@ def _apply_order_state(strategy, o, border, db_path):
         price = _incremental_fill_price(already, prev_avg, fq, fp)
         if price is None:
             return _quarantine(strategy, o, broker_id, f"cumulative fill {fq} @ {fp} contradicts the {already} @ "
-                                                       f"{prev_avg} already booked", db_path)
+                                                       f"{prev_avg} already booked", db_path, border)
         try:
             portfolio.apply_fill(strategy, o["symbol"], o["side"], delta, price, db_path=db_path,
                                  order_update=(o["id"], status, fq, fp), broker_order_id=broker_id,
@@ -440,23 +467,49 @@ def _apply_order_state(strategy, o, border, db_path):
             # ledger). Review R2: this used to close the order as "reconcile_error",
             # showing the shares as filled although nothing was booked, and released
             # it. It now stays open and unverified until a human resolves it (P-8).
-            return _quarantine(strategy, o, broker_id, f"broker fill could not be booked: {e}", db_path)
+            return _quarantine(strategy, o, broker_id, f"broker fill could not be booked: {e}", db_path, border)
+        if disputed:
+            # apply_fill closed the dispute in the same transaction (P-8).
+            _dispute_resolved(strategy, o, broker_id, f"broker reports {status} {fq} @ {fp}; booked {delta} more, "
+                                                       "so the booked total now equals the broker's", db_path)
         return status, fq, fp
     if delta < -tol:
         # The broker now reports LESS than was already booked: an out-of-order or
         # stale response. Never un-book a fill from it. A non-terminal report is
         # ignored (a newer one will come); a terminal one contradicts the ledger and
         # keeps the order open for a human instead of closing it on bad data.
-        if status in TERMINAL_STATUSES:
+        if status in TERMINAL_STATUSES or disputed:
             return _quarantine(strategy, o, broker_id, f"broker reports {status} with {fq} filled but {already} "
-                                                       "is booked", db_path)
+                                                       "is booked", db_path, border)
         return o.get("status") or status, already, prev_avg
     # No new quantity.
+    if disputed:
+        # Owner policy P-8: the dispute ends only on evidence that establishes the
+        # booked accounting: the same quantity AND, when anything is booked, the
+        # same average price. A report without a price cannot confirm the cost.
+        if already <= tol:
+            agrees = True
+        elif fp is None or prev_avg is None:
+            agrees = False
+            why = f"broker reports {status} {fq} with no average price; the booked cost ({already} @ {prev_avg}) " \
+                  "cannot be confirmed"
+        else:
+            agrees = abs(fp - prev_avg) <= PRICE_REVISION_TOLERANCE * prev_avg
+            why = f"broker reports {status} {fq} @ {fp}; booked {already} @ {prev_avg}"
+        if not agrees:
+            return _quarantine(strategy, o, broker_id, why, db_path, border)
+        did = portfolio.resolve_dispute_consistent(o["id"], status, _evidence(border, "report agrees with the booked fill"),
+                                                   broker_order_id=broker_id, expected_filled_qty=already,
+                                                   db_path=db_path)
+        if did is None:
+            return _superseded(o, db_path)
+        _dispute_resolved(strategy, o, broker_id, f"broker reports {status} {fq} @ {fp}, as booked", db_path)
+        return status, fq, prev_avg
     if already > tol and fp is not None and prev_avg is not None and \
             abs(fp - prev_avg) > PRICE_REVISION_TOLERANCE * prev_avg:
         if status in TERMINAL_STATUSES:
             return _quarantine(strategy, o, broker_id, f"final report revises the average of the {already} booked "
-                                                       f"shares from {prev_avg} to {fp}", db_path)
+                                                       f"shares from {prev_avg} to {fp}", db_path, border)
         if (o["id"], fp) not in _REVISIONS_NOTED:
             _REVISIONS_NOTED.add((o["id"], fp))
             print(f"[execution] {strategy} order {o['id']} {o['symbol']}: broker revised the average of the {already} "
@@ -517,6 +570,21 @@ def reconcile_open_orders(api, strategy, db_path=None, report=None):
             continue
         elif not _is_not_found(err) and classify_exception(err) is not None:
             stop_at = i                   # broker unreachable or rate-limiting: defer the rest
+        if border is None and str(o.get("status") or "").lower() == INCONSISTENT_FILL:
+            # Owner policy P-8: neither a not-found answer nor a failed lookup settles
+            # a disputed fill. The order stays disputed and blocking; the observation
+            # is added to the dispute's evidence (repeats are only counted).
+            source = "not_found" if err is not None and _is_not_found(err) else "lookup_failed"
+            detail = short_error(err) if err is not None else "no broker or client order id to look up"
+            _quarantine(strategy, o, o.get("broker_order_id"),
+                        "broker has no record of the order" if source == "not_found"
+                        else f"broker lookup failed: {detail}",
+                        db_path, evidence=dict(source=source, detail=detail))
+            still_open.append(dict(o))
+            unverified.append(o["id"])
+            if _age_hours(o.get("submitted_at")) * 3600 >= UNRESOLVED_ORDER_ALERT_SECONDS:
+                stale.append(o)
+            continue
         if border is None:
             if err is not None and _is_not_found(err):
                 if not o.get("broker_order_id") and _age_hours(o.get("submitted_at")) * 60 < UNKNOWN_ORDER_GRACE_MINUTES:
@@ -647,7 +715,11 @@ def submit_and_track(api, strategy, symbol, side, qty, signal_price, reason,
 
     refresh = {}
     still_open = reconcile_open_orders(api, strategy, db_path=db_path, report=refresh)
-    if any(o["symbol"] == symbol for o in still_open):
+    # Owner policy P-8: a disputed BUY that can no longer fill at the broker does not
+    # stop a sell of the shares the ledger holds (a protective exit). Re-checked
+    # inside the reservation transaction (portfolio.reserve_sell_order).
+    exempt = portfolio.exit_exempt_order_ids(strategy, symbol, db_path=db_path) if side == "sell" else set()
+    if any(o["symbol"] == symbol and o["id"] not in exempt for o in still_open):
         return OrderResult(strategy, symbol, side, qty, "refused",
                            message=f"{strategy} already has an open {symbol} order; not submitting another")
     if side == "buy":
@@ -792,9 +864,13 @@ def submit_and_track(api, strategy, symbol, side, qty, signal_price, reason,
         local_status = "awaiting_fill_price" if filled_qty > 0 else status
         portfolio.update_order(row_id, local_status, db_path=db_path, **mine)
     if why is not None:
+        done = portfolio.mark_disputed(row_id, why, dict(source="broker_report", broker_status=status,
+                                                         broker_qty=filled_qty, broker_avg=filled_avg_price,
+                                                         detail=f"{why}; reply to the submission"),
+                                       broker_order_id=order_id, db_path=db_path, **mine)
+        tag = f" (fill dispute #{done['dispute_id']})" if done else ""
         print(f"[execution] {strategy} {side} {qty} {symbol}: {why}; nothing booked, order kept open as "
-              f"{INCONSISTENT_FILL} for reconciliation")
-        portfolio.update_order(row_id, INCONSISTENT_FILL, db_path=db_path, **mine)
+              f"{INCONSISTENT_FILL}{tag} for reconciliation")
         status, filled_qty = INCONSISTENT_FILL, 0.0
 
     log_trade(strategy, symbol, side.upper(), signal_price, qty, pnl=realized, reason=reason,

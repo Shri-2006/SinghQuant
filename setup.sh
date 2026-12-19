@@ -70,7 +70,10 @@ if [[ "$PINNED" == "1" ]]; then
     python -m pip install -r requirements-py311-pinned.txt
   else
     pinned_no_rl="$(mktemp)"
-    grep -viE '^[[:space:]]*(torch|stable-baselines3|gymnasium)[[:space:]]*==' requirements-py311-pinned.txt > "$pinned_no_rl"
+    # also drop the CPU torch index: without torch it is not needed, and a non-RL
+    # install then does not depend on download.pytorch.org being reachable
+    grep -viE '^[[:space:]]*(torch|stable-baselines3|gymnasium)[[:space:]]*==|^[[:space:]]*--extra-index-url[[:space:]]+https://download\.pytorch\.org' \
+      requirements-py311-pinned.txt > "$pinned_no_rl"
     python -m pip install -r "$pinned_no_rl"
     rm -f "$pinned_no_rl"
   fi

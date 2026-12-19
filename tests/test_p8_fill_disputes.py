@@ -344,6 +344,30 @@ def test_the_open_order_list_points_to_the_dispute(db_path, capsys):
     assert rc == 1 and "open fill dispute" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("broker_answer", ["still_contradicts", "not_found", "opens_in_this_pass"])
+def test_an_old_dispute_is_alerted_with_the_dispute_procedure_not_a_release(db_path, broker_answer):
+    if broker_answer == "opens_in_this_pass":
+        # Pending for two hours, then the broker reports 50 filled of the 5 requested.
+        api = FakeAlpaca(prices={"SPY": 100}, fill_mode="pending")
+        oid = ex.submit_and_track(api, "stable", "SPY", "buy", 5, 100, "entry", wait=False, db_path=db_path).order_id
+        row_id, = [o["id"] for o in portfolio.open_orders("stable", db_path=db_path)]
+        api.orders[oid].update(status="filled", filled_qty=50.0, filled_avg_price=100.0)
+    else:
+        api, oid, row_id = _price_dispute(db_path)
+    if broker_answer == "not_found":
+        api.forget_order(oid)
+    with sqlite3.connect(db_path) as conn:   # the dispute is two hours old
+        conn.execute("UPDATE orders SET submitted_at = datetime('now', '-2 hours') WHERE id = ?", (row_id,))
+    alerts = []
+    ctx = make_ctx("stable", api, {"SPY": None}, db_path=db_path, alert=lambda **kw: alerts.append(kw))
+    run_cycle(ctx, api, **FAST)
+    mine = [a for a in alerts if str(row_id) in a["message"]]
+    assert [a["alert_type"] for a in mine] == ["FILL DISPUTE UNRESOLVED"], alerts
+    assert "Resolving a disputed fill" in mine[0]["message"] and "release it" not in mine[0]["message"]
+    assert _dispute(db_path, row_id)["state"] == "open"
+    assert portfolio.order_state(row_id, db_path)[0] == "inconsistent_fill"
+
+
 # ---------------------------------------------------------------------------
 # Protective exits and duplicate submissions while a dispute is open
 # ---------------------------------------------------------------------------

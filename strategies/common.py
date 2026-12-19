@@ -957,6 +957,16 @@ def _alert_unresolved_orders(ctx, stale):
         if last is not None and (now - last).total_seconds() < MODEL_ALERT_REPEAT_SECONDS:
             continue
         ctx.runtime[key] = now
+        if str(o.get("status") or "").lower() == portfolio.DISPUTED_STATUS:
+            # Owner policy P-8: a release is refused for a disputed fill; point to the dispute procedure.
+            _safe_alert(ctx, "FILL DISPUTE UNRESOLVED",
+                        f"{ctx.name} {o['side']} {o['requested_qty']} {o['symbol']} (order row {o['id']}, client id "
+                        f"{o.get('client_order_id')}, submitted {o.get('submitted_at')}): the broker's report "
+                        "contradicts what is booked. New entries of this strategy stay blocked. The engine ends the "
+                        "dispute by itself when the broker's figures agree with the ledger; otherwise see "
+                        "`python -m tools.reconcile_order disputes` and docs/DEPLOYMENT.md, 'Resolving a disputed "
+                        "fill'. A release is refused.", None)
+            continue
         _safe_alert(ctx, "ORDER OUTCOME UNKNOWN",
                     f"{ctx.name} {o['side']} {o['requested_qty']} {o['symbol']} (order row {o['id']}, client id "
                     f"{o.get('client_order_id')}) has had no verifiable broker state since {o.get('submitted_at')}. "

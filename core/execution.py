@@ -622,7 +622,7 @@ def reconcile_open_orders(api, strategy, db_path=None, report=None):
             if status in UNVERIFIED_LOCAL_STATUSES or _order_fill_state(border)[1] is None:
                 unverified.append(o["id"])
                 if _age_hours(o.get("submitted_at")) * 3600 >= UNRESOLVED_ORDER_ALERT_SECONDS:
-                    stale.append(o)
+                    stale.append({**o, "status": status, "filled_qty": fq})
     if stop_at is not None and orders:
         _RECONCILE_START[key] = (start + stop_at + 1) % len(orders)
         if deferred:

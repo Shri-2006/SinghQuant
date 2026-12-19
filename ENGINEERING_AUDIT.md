@@ -1431,6 +1431,8 @@ These are detailed in `FOURTH_PASS_VALIDATION.md` §4. In short:
 | P-5 | `MAX_POSITION_SIZE` | A sizing target, not a fill cap: slippage can exceed it slightly (the Dec 18 AAPL, MSFT and DIA fills) | Enforce on fills |
 | P-6 | Kill-switch confirmation across an outage | The pending streak is kept through an outage, neither advanced nor reset. The confirming reading after it is broker-corroborated | Reset the streak after an outage |
 | P-7 | Docker restart policy | Use the repository's `restart: unless-stopped`. run.py bounds its own restarts | A Docker-side `on-failure:N` cap (see validation §8) |
+| P-8 | Unbookable or contradictory broker fill (independent review R2) | The order stays open as `inconsistent_fill`, books nothing and blocks new entries of its strategy until a consistent broker report arrives. The release tool refuses it whenever the broker shows a filled quantity other than the booked one (that fill would be lost) | A documented manual resolution procedure (adjust the ledger from the broker's activity record, then release) |
+| P-9 | Dashboard binding and §10 step 6 (independent review) | Not changed in the repository. Step 6 is marked "do not run yet": `docker compose up -d` starts the trading services, and `8501:8501` publishes the dashboard on all interfaces, against the Acer's loopback binding and SSH tunnel | Change the mapping to `127.0.0.1:8501:8501` and re-enable step 6 |
 
 ### 15.6 Remaining risks after the fourth pass
 

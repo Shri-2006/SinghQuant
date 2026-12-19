@@ -156,46 +156,156 @@ Tests: 418 passed, 0 skipped, 0 deselected.
 
 Tests: **438 passed, 0 skipped, 0 deselected.**
 
+## Milestone 7: independent review of `0ea5f1b` (R1 to R7)
+
+Branch: `claude/independent-review-fixes`, created from `0ea5f1b` (the tip of
+`claude/cool-curie-rv9ccr`) with a clean tree. No later work existed on it.
+History was not rewritten. `main` and `acer-integration-fixes` are untouched.
+
+**The reviewer's probes.** `tests/test_independent_reliability.py` was added
+unchanged in `c14eca1` (sha256 `97aad54e74c3f17d...`). It was then run
+unchanged on `0ea5f1b`: **19 failed, 3 passed**, as the review expected. The
+19 failures are the 14 probe functions and their parametrized cases; the 3
+passes are the positive controls. After `83b651a`: **22 passed**. No probe
+was edited, skipped or replaced: the private functions the probes use
+(`_apply_order_state`, `broker_position_qty`) kept their names, and the
+concurrency barrier is still reached.
+
+| ID | Commit | Before (on `0ea5f1b`) | After |
+|---|---|---|---|
+| R1 | `e427ba3` | After a lost acknowledgement on one ticker, the next ticker of the same cycle still opened a position | An order with an unknown outcome stops every later entry of the strategy at once, in the same cycle and after a restart. Exits proceed |
+| R2 | `7f42e1d` | A "filled" report with a null, empty or zero quantity was booked; 50 filled for 5 requested created inventory; an oversized sell became terminal `reconcile_error` (a false release); NaN or inf positions were authoritative | Contradictory reports are booked as nothing and the order stays open as `inconsistent_fill`, blocking entries. Non-finite quantities are unknown everywhere |
+| R3 | `b7c4d07` | A price revision with no new quantity booked $528 instead of $530; a stale snapshot reopened a terminal order | Every order-row write is a compare-and-set on (status, filled quantity). A terminal row is never reopened. The stored average is always the booked one; a revised final price is quarantined |
+| R4 | `bac3c50` | 7 pending lookups under 429 (Retry-After 300) tripped the watchdog at 1800 s; `penalize` overflowed at the 1025th call | A rate-limit wait reports progress every 60 s from the waiting thread itself; one wait is bounded (360 s) and a pass stops at the first rate limit and rotates. `penalize` saturates. Real hangs and SIGTERM are still detected |
+| R5 | `b8b177a` | A frame with a zero or NaN close skipped the stop; a rejected stop printed "closed SPY" | An invalid close runs only the protective checks, against a broker quote. Exit messages, the journal and the kill-switch alert report what was confirmed |
+| R6 | `41ce1c5` | Two workers both submitted SPY: the open-order check ran outside the reservation | The symbol check, the unknown-outcome check and the reservation are one transaction, for buys and (new) for sells. The transaction ends before broker I/O |
+| R7 | `83b651a` | `BadResponse("<html>502 Bad Gateway</html>")` let the cycle report ready; `KeyError("timeout")` was classified as a timeout | Programming errors are never outages. A non-JSON Polygon body is a server error; the fetcher keeps the HTTP status. Only a usable frame clears a market-data outage |
+
+**Regression tests.** `tests/test_review_fixes.py` has 78 tests covering:
+- immediate submission and later reconciliation;
+- recovery with fresh broker evidence;
+- process restart;
+- concurrent writers (threads, and four separate processes on one database);
+- partial sells;
+- rate-limit recovery;
+- an intentional SIGTERM during a rate-limit wait;
+- classification both ways;
+- the fetcher against a local 127.0.0.1 server.
+
+Each group was run against the code before its fix with the tests in place,
+and failed as expected except the stated controls:
+
+| Finding | Tests failing before the fix | Passing controls |
+|---|---|---|
+| R1 | 4 of 5 | the protective-exit test |
+| R2 | 14 of 22 | |
+| R3 | 5 | the restart test |
+| R4 | the storm, rotation and hang tests | SIGTERM |
+| R5 | 3 | 5 |
+| R6 | 6 of 7 | the exit-not-blocked test |
+| R7 | 20 of 28, and both `run_cycle` recovery tests with only that change reverted | 8 |
+
+One existing test changed meaning (R2 reverses a fourth-pass policy):
+`test_s04_oversized_sell_fill_does_not_crash_reconciliation` now expects
+`inconsistent_fill` and blocked entries instead of a terminal
+`reconcile_error`. The change is commented in the test.
+
+**Commands (pinned venv, Python 3.11.18, no torch):**
+
+```bash
+python -m pytest tests/test_independent_reliability.py -v -p no:cacheprovider
+python -m pytest tests/test_review_fixes.py -q -p no:cacheprovider
+python -m pytest tests/ -q -p no:cacheprovider
+python -m tools.outage_simulation --strategy stable --scenario dec18
+python -m tools.outage_simulation --strategy stable --scenario week
+python -m tools.outage_simulation --strategy stable --scenario flapping
+python -m tools.outage_simulation --strategy risky1 --scenario dec18
+python -m tools.outage_simulation --strategy risky1 --scenario week
+python -m tools.outage_simulation --strategy risky1 --scenario flapping
+```
+
+**Results at the branch tip (code as of `83b651a`, plus one P-8 test):**
+- Probes: 22 passed.
+- Full suite: **538 passed**, 0 skipped. That is 438 earlier tests, 22 probes and 78 regression tests.
+- All six simulations exit 0, each with 5 of 5 checks passing and 0 watchdog failures.
+- Maximum heartbeat age, against the 1800 s limit:
+
+| Scenario | stable | risky1 |
+|---|---|---|
+| dec18 | 299.1 s | 293.2 s |
+| week | 300.0 s | 300.0 s |
+| flapping | 274.0 s | 287.0 s |
+
+**Unchanged:** budgets, strategy signals, risk thresholds, timeouts (the
+watchdog stays at 1800 s) and paper-only defaults. No schema migration (the
+new status `inconsistent_fill` is a value in the existing column).
+
+**Not done, as the review asked:** §10 step 6 of `FOURTH_PASS_VALIDATION.md`
+(see policy P-9). No Docker, Acer V7, Oracle, deployment, service start or
+real account was used. The Dec 18 backup and the six-position ledger were not
+touched. Physical Docker validation and the supervised paper session are left
+to the owner.
+
+**Policy decisions for the owner (P-8, P-9).** These are added to
+`ENGINEERING_AUDIT.md` §15.5:
+
+- **P-8:** an unbookable or contradictory broker fill keeps its order open
+  as `inconsistent_fill`, blocking new entries of the strategy, until a later
+  broker report is consistent or a human resolves it. The release tool
+  (`tools/reconcile_order.py`) refuses it whenever the quantity the operator
+  sees filled at the broker differs from the booked quantity, because the
+  difference would be lost. A release that matches the booked quantity
+  passes, as before. How to resolve a real unbooked fill is the owner's
+  decision.
+- **P-9:** the repository's compose file publishes the dashboard as
+  `8501:8501`, on all interfaces. On the Acer the dashboard is bound to
+  loopback and reached by SSH tunnel. Keep that binding, and do not run
+  `docker compose up -d` from §10 step 6 until the owner has decided.
+
+**Process note:** an ad-hoc debugging script of mine imported `core.logger`
+from the repository root without `SINGHQUANT_DB_PATH`. The module creates
+the default `trades.db` on import, by design. That empty file made
+`test_smoke_imports_pass_without_network_or_credentials` fail once. I
+identified the cause, removed the file and reran; no test creates it.
+
 ## Status
 
-**Current task:** complete. Final report delivered.
+**Current task:** independent review R1 to R7: complete on
+`claude/independent-review-fixes` (`83b651a`). The fourth-pass report for
+`claude/cool-curie-rv9ccr` (`0ea5f1b`) stands as delivered.
 
-**Confirmed findings:** F-01 to F-18 (`ENGINEERING_AUDIT.md` §15.2).
+**Confirmed findings:**
+- F-01 to F-18 (`ENGINEERING_AUDIT.md` §15.2): all fixed.
+- R1 to R7 (milestone 7): all fixed.
 
-- Critical: F-01.
-- High: F-02 to F-08 and F-11.
-- Medium: F-10, F-13 and F-15.
-- Low/Medium: F-09 and F-18.
-- Low: F-12, F-14, F-16 and F-17.
-
-**Changes completed:** all 18 findings are fixed, with regression tests. No
-strategy, feature, threshold, budget or schema change.
-
-**Tests performed:**
-
-- The pinned suite: 438 passed.
-- The unpinned core install: 425 passed, 1 failed and 2 collection errors,
-  all from optional RL and backtest extras that the core install omits.
-- The variant image: see milestone 6.
-- Pre-fix reproductions on `c99c4d0`.
+**Tests:** 538 passed in the pinned venv. The six outage simulations pass.
 
 **Outstanding (owner or physical host):**
 
-- Build the real `--with-rl` image.
+- Build the real `--with-rl` image and run the suite inside it. Expected at
+  the final commit: 537 passed, 1 skipped. This has not been verified in an image in
+  this pass.
 - Validate on the Acer V7: tests in the image, the supervised session, and
-  the network drill (`FOURTH_PASS_VALIDATION.md` §10–11).
+  the network drill (`FOURTH_PASS_VALIDATION.md` §10–11). Skip §10 step 6
+  until P-9 is decided.
 - ARM64 build and tests.
-- Confirm the real API rate limits.
-- Decide policies P-1 to P-7.
+- Confirm the real API rate limits, and how real Alpaca and Polygon replies
+  look under 429 and 5xx.
+- Decide policies P-1 to P-9.
 - Still open from earlier passes: H-3, H-4, M-4, M-5, M-7.
 
 **Known limitations:**
 
-- Nothing has run against Alpaca, Polygon, the Acer or ARM64.
-- The 429 provider is unverified.
+- Nothing has run against Alpaca, Polygon, the Acer, Docker in this pass, or
+  ARM64.
+- The broker behaviour in R1 to R6 is from FakeAlpaca, and the Polygon
+  replies in R7 are from a local server.
 - The SDK hardening relies on private attributes, guarded so the bot refuses
   to run if they change.
 
-**Recommended next action:** on the Acer, run `FOURTH_PASS_VALIDATION.md` §10
-steps 1–6, then one supervised paper session and the §11.2 drill, before any
-unattended run.
+**Recommended next action:**
+1. Review the seven R commits.
+2. Decide P-8 and P-9.
+3. On the Acer, run `FOURTH_PASS_VALIDATION.md` §10 steps 1–5 from this
+   branch.
+4. Run one supervised paper session before any unattended run.

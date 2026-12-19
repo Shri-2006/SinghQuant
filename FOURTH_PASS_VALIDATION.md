@@ -640,8 +640,11 @@ docker compose build
 docker run --rm --network none singhquant:local python -m pytest tests/ -q -p no:cacheprovider
 ```
 
-Expected: `437 passed, 1 skipped`. The skip is `test_infra_compose.py`, "not
-a git checkout". Anything else is a finding: keep the output.
+Expected at `0ea5f1b`: `437 passed, 1 skipped`. The skip is
+`test_infra_compose.py`, "not a git checkout". With the independent-review fixes
+(branch `claude/independent-review-fixes`) the expected result is `537
+passed, 1 skipped`. This count is inferred from the pinned venv (538 passed)
+and has not yet been observed in an image. Anything else is a finding: keep the output.
 
 **4. Smoke test and outage simulations inside the image, without network:**
 
@@ -662,6 +665,13 @@ docker run --rm --network none -v "$PWD/database/backups:/b" singhquant:local py
 ```
 
 **6. Start and verify:**
+
+> **Do not run this step yet (independent review, policy P-9).** `docker
+> compose up -d` starts the trading services, and the repository's compose
+> file publishes the dashboard as `8501:8501`, on all interfaces. That conflicts
+> with the Acer's loopback-only dashboard and SSH tunnel: keep the local binding.
+> Wait for the owner's decision on P-9. Never start a second writer on the same
+> account or database.
 
 ```bash
 docker compose up -d

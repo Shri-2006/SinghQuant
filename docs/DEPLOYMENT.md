@@ -176,8 +176,20 @@ flag, cross-strategy liquidation, unenforced budgets, ...).
 | Situation | What you see | What to do |
 |---|---|---|
 | Model missing or invalid | dashboard "Degraded: no new entries", `MODEL UNAVAILABLE` alert every 6 h | publish or register the model (`tools/model_manifest.py`) |
-| Broker API outage | heartbeat `SUSPECT`, alert after 3 cycles | nothing is liquidated; wait or check connectivity |
+| Broker unreachable (DNS, network, timeout, 5xx, 429) | heartbeat `DEGRADED`, not ready, reason "broker outage (network) since ..."; the first failure is logged in full, then a summary every 10 min; `BROKER OUTAGE` alert after 15 min, `BROKER RECOVERED` when it returns | nothing to do for the process: it stays up, retries every 30 s to 5 min and reconciles by itself. Existing positions cannot be managed while the broker is unreachable, so check connectivity if it lasts |
+| Credentials refused (HTTP 401/403) | heartbeat `DEGRADED`, category `auth` in the reason, retried with backoff | fix the keys in `.env`, then `docker compose up -d trading_bots`; waiting does not help |
+| Market data unreachable, broker up | heartbeat `DEGRADED` ("market_data outage ..."); `MARKET_DATA OUTAGE` alert after 15 min | stops and a confirmed kill switch keep running on broker quotes; no new entries until data returns |
+| After any outage | not ready, "broker reconciliation pending (since: ...)" | automatic: entries resume once open orders and positions have been reconciled |
+| Risk reading cannot be validated | heartbeat `SUSPECT`, alert after 3 cycles | nothing is liquidated; check the broker connection and `tools.reconcile_position` |
+| Internal (programming) fault | heartbeat `FAULT` with the error; liveness is not refreshed, so the container goes unhealthy and the watchdog restarts the process after 30 min | read the traceback in `docker compose logs trading_bots` (printed once per distinct error) |
+| Order outcome unknown | `ORDER OUTCOME UNKNOWN` alert after 1 h, then every 6 h; that strategy opens no new entries and the order keeps its budget reservation (never released by age) | check the order in the Alpaca dashboard by client order id, then `python -m tools.reconcile_order` (dry run) and `... release ORDER_ID --broker-filled-qty QTY --note ... --confirm` |
+| HTTP 429 (rate limited) | "rate_limited" in the reason; every thread using that key pauses (Retry-After, at most 5 min) | if frequent, set `SINGHQUANT_POLYGON_REQUESTS_PER_MINUTE` / `SINGHQUANT_ALPACA_REQUESTS_PER_MINUTE` to the subscription's real limit |
 | Ledger discrepancy | `LEDGER DISCREPANCY` alert | `python -m tools.reconcile_position` |
-| Crash loop (3 unclean exits/hour) | `CRASH LOOP: SAFE MODE` alert; no new entries | find the cause, then `python -m tools.safe_mode clear --note ... --confirm` |
+| Crash loop (3 unclean exits that ended within 6 h) | `CRASH LOOP: SAFE MODE` alert; no new entries | find the cause, then `python -m tools.safe_mode clear --note ... --confirm` |
 | Thread died, restart budget spent | `STRATEGY THREAD FAILED - NOT RESTARTING` | that strategy's positions are unmanaged: intervene now |
 | Storage/schema error at start | `STARTUP FAILED` alert, exit 2 after 5 min | fix `./database` (see the message), `docker compose up -d` |
+
+Outage behaviour, the recommended restart policy and the physical outage drill
+are explained in `FOURTH_PASS_VALIDATION.md` sections 8 to 12. To rehearse
+outages without any network or credential, run
+`python -m tools.outage_simulation --list`.

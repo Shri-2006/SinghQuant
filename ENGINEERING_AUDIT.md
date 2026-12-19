@@ -845,6 +845,581 @@ daemon). The image is built and tested by CI on amd64 and arm64.
 
 ---
 
+## 15. Fourth-pass reliability audit (branch `claude/cool-curie-rv9ccr`, 2026-12-19)
+
+Scope: the December 18, 2026 paper-trading incident (a household DNS
+outage ended in three watchdog exits and a stopped container), outage
+recovery, rate limiting, order and fill accounting, optional services and
+deployment tooling. Base: `c99c4d0` (`acer-integration-fixes`).
+
+The rules were the same as in earlier passes:
+- **No strategy, feature, label, hyperparameter, risk threshold, budget or
+  position size was changed.**
+- No broker, data provider or real database was contacted.
+- Validation used `tests/fakes.FakeAlpaca`, a simulated clock
+  (`tests/outage_sim.py`), local 127.0.0.1 HTTP servers and temporary SQLite
+  files.
+
+The evidence and procedures are in `FOURTH_PASS_VALIDATION.md`. The
+milestone log is `FOURTH_PASS_PROGRESS.md`.
+
+How each finding was discovered is labelled:
+- **reproduced**: a test failed on `c99c4d0` before the fix;
+- **code**: established by reading the code or the installed SDK source;
+- **incident**: follows from the December 18 observations as the owner
+  reported them;
+- **found by tool**: surfaced while running the new simulation tool.
+
+Statuses:
+- **fixed**: corrected and covered by a regression test;
+- **mitigated**: risk reduced, with a residual limitation listed;
+- **open**: not corrected.
+
+### 15.1 December 18 root cause (summary)
+
+Code-based conclusion, consistent with every reported observation. It is
+not confirmed against the raw logs, which stayed on the Acer host.
+
+1. `run_cycle` started with an unguarded `api.get_clock()`.
+2. When DNS failed, the exception reached `run_forever`'s generic handler,
+   which printed "Unexpected error ... restarting in 60 seconds" and slept
+   60 s **without writing a heartbeat**. The loop retried forever, so the
+   thread was alive and responsive but silent.
+3. After `WATCHDOG_HANG_SECONDS` (1800 s) the supervisor declared it hung and
+   exited with code 3.
+4. Each restart met the same wall about 30 minutes later:
+   - 17:42:36 → 18:12:39 UTC;
+   - 18:12:43 → 18:43:03 UTC.
+5. The test container's `--restart on-failure:2` was spent after the third
+   exit (13:43:04 EST, `Restarts=2`, `ExitCode=3`).
+6. When connectivity returned around 16:20 EST, no process was running.
+7. SAFE MODE never engaged. It needs 3 unclean exits that **started** within
+   3600 s, and exits 30 minutes apart can never be three in such a window
+   (`Safe mode: None`).
+8. In the simulation of the same timeline, the pre-fix code is declared hung
+   at 12:42:04 EST. The first recorded shutdown was at 12:42:32 EST.
+
+### 15.2 Findings
+
+#### F-01 Critical: an external outage became a silent hang and a watchdog exit loop
+
+- **Discovered by:** incident + reproduced.
+- **Status:** fixed.
+- **Root cause:**
+  - `get_clock()` was unguarded.
+  - The generic exception handler slept without a heartbeat.
+  - No exception classification existed, so a network failure and a
+    programming error were handled identically.
+- **Consequences:** every outage longer than 30 minutes killed the process.
+  With a finite Docker restart policy, trading stopped for good and positions
+  were left unmanaged. This is what happened on December 18.
+- **Files:** `core/resilience.py` (new), `strategies/common.py`, `core/config.py`.
+- **Correction:**
+  - `classify_exception` sorts errors into network, timeout, rate-limited,
+    server-error, auth or storage-busy. Anything else is an internal fault.
+  - A broker outage ends the cycle early with a **DEGRADED** heartbeat
+    (alive, not ready, reason given).
+  - `run_forever` backs off 30–300 s with equal jitter. Waits are chunked and
+    refresh the heartbeat, and each chunk honours SIGTERM.
+  - Logging is per-service `ServiceHealth`: the first failure in full, then a
+    summary every 10 minutes. An alert is sent once after 15 minutes and again
+    on recovery.
+  - A market-data outage does **not** end the cycle (see F-08).
+- **Tests:** `tests/test_fourth_pass_outage.py` (18), which includes:
+  - the December 18 4 h outage run to Monday's open;
+  - 24 h;
+  - a simulated week with five interruptions;
+  - flapping;
+  - each service down alone;
+  - market close and reopen during an outage;
+  - start during an outage;
+  - SIGTERM during backoff and during the market-closed wait.
+
+  12 of these 16 outage tests failed on `c99c4d0`.
+- **Limitations:**
+  - Validated on simulated time and fake services only. The real DNS,
+    TLS and proxy behaviour of the Acer host is untested.
+  - `get_account` inside the optional Discord heartbeat is skipped when
+    Discord is not configured (F-09).
+
+#### F-02 High: an internal fault must still be detected; supervisor messages did not say which failure it was
+
+- **Discovered by:** code.
+- **Status:** fixed.
+- **Root cause:** once outages are survivable, an always-fresh heartbeat
+  would hide a programming error that fails every cycle.
+- **Consequences:** a broken strategy could look healthy indefinitely.
+- **Files:** `strategies/common.py`, `core/logger.py` (`log_fault_status`),
+  `run.py`.
+- **Correction:**
+  - An unclassified exception is an **INTERNAL FAULT**. It writes status
+    `FAULT`, ready 0, with the error, but **does not refresh `last_seen`**.
+  - Progress heartbeats are suppressed while faulting, so the watchdog still
+    detects it after 1800 s.
+  - A traceback is printed once per distinct error, and the fault retries
+    with backoff up to 600 s.
+  - `Supervisor.describe_failure` reports "thread died", "INTERNAL FAULT ...:
+    error" or "hung, no heartbeat for N min; last status".
+  - `run.py` turns a startup storage failure into the delayed fatal exit
+    instead of a traceback.
+- **Tests:**
+  - `test_persistent_internal_fault_is_still_detected_by_the_watchdog`;
+  - `test_genuinely_hung_thread_is_detected`;
+  - `test_dead_strategy_thread_is_still_a_failure`;
+  - `test_fault_status_never_refreshes_liveness`;
+  - `test_watchdog_message_distinguishes_fault_hang_and_death`;
+  - `test_supervisor_startup_storage_failure_is_a_delayed_fatal_exit`.
+- **Limitations:** the classification is by exception type and message.
+  An unfamiliar network exception from a future SDK would be treated as a
+  fault: watchdog-visible, never silently healthy.
+
+#### F-03 High: the crash-loop window could not see 30-minute exit loops
+
+- **Discovered by:** incident + reproduced.
+- **Status:** fixed.
+- **Root cause:** unclean exits were counted by `started_at` over 3600 s.
+  A hang takes 1800 s to detect, so three hang exits never fit.
+- **Consequences:** SAFE MODE and the restart budget were unreachable for the
+  December 18 failure mode.
+- **Files:** `core/lifecycle.py`, `core/config.py`.
+- **Correction:** exits are counted by `ended_at` within
+  `CRASH_LOOP_WINDOW_SECONDS` = 6 h, which holds `MAX_WATCHDOG_RESTARTS`
+  detections. The thresholds themselves (3 exits for SAFE MODE, 5 for the
+  restart budget) are unchanged.
+- **Tests:**
+  - `test_crash_loop_window_can_hold_enough_watchdog_failures`;
+  - `test_repeated_thirty_minute_watchdog_exits_reach_safe_mode_and_the_restart_budget`;
+  - `test_a_long_run_that_ends_uncleanly_is_counted`.
+- **Limitations:** a run that ends uncleanly after a long healthy period is
+  counted. This is intended, because it was still a crash.
+
+#### F-04 High: no request timeouts in the Alpaca SDK, the Polygon client or the RSS fetch
+
+- **Discovered by:** code, confirmed against the installed SDK source and a
+  local stalled server.
+- **Status:** fixed.
+- **Root cause:**
+  - alpaca-trade-api 3.0.0 passes no `timeout` to requests.
+  - polygon-api-client 1.16.3 builds a `urllib3.Timeout` but never passes it
+    to its pool.
+  - `feedparser.parse(url)` has no timeout.
+- **Consequences:** a half-open connection blocks a strategy thread
+  indefinitely. That is a genuine hang, ending in a watchdog exit.
+- **Files:** `paper_trading/alpaca_paper.py` (`GuardedSession`,
+  `harden_client`), `data/polygon_fetcher.py` (`_limited_pool`, `get_client`),
+  `data/sentiment_fetcher.py`, `core/config.py`.
+- **Correction:**
+  - Connect/read timeouts are 10/30 s for the broker and market data, and
+    10 s for auxiliary sources.
+  - `harden_client` and `get_client` refuse to run if the SDK internals they
+    patch have changed. The failure is loud; they never run without timeouts.
+- **Tests:**
+  - `test_alpaca_sdk_alone_sends_no_timeout` (evidence);
+  - `test_alpaca_stalled_read_times_out`;
+  - `test_polygon_client_alone_applies_no_timeout` (evidence);
+  - `test_polygon_pool_has_real_timeouts`;
+  - `test_rss_fetch_has_a_timeout`;
+  - `test_harden_client_refuses_unknown_sdk_internals`.
+- **Limitations:**
+  - Depends on private SDK attributes (`_session`, `_retry`, `_pool`). This is
+    guarded and pinned in `requirements-alpaca-runtime.txt`.
+  - DNS resolution time is bounded by the OS resolver, not by these timeouts.
+
+#### F-05 High: no shared rate limiting; 429s retried immediately; blocking SDK retries
+
+- **Discovered by:** code + incident: 18 HTTP 429 log matches between 09:35
+  and 12:05 EST. **Which provider returned them is not confirmed** (see
+  15.4).
+- **Status:** fixed.
+- **Root cause:**
+  - Each thread paced itself alone.
+  - Polygon's client retried 429 up to 3 times at a 0.1 s backoff.
+  - The Alpaca SDK retried 429/504 with blocking 3 s sleeps, deaf to SIGTERM.
+    It would also re-send `POST /orders` on 504.
+- **Consequences:** a 429 burst multiplied itself. A retried order submission
+  could duplicate an order the broker had already accepted.
+- **Files:** `core/ratelimit.py` (new), `paper_trading/alpaca_paper.py`,
+  `data/polygon_fetcher.py`, `data/sentiment_fetcher.py`, `metrics/risk.py`,
+  `run.py` (process shutdown event), `core/config.py`.
+- **Correction:**
+  - One sliding-window limiter is shared per provider and key (keyed by a
+    hash, never the key itself).
+  - A 429 pauses every caller: Retry-After is honoured, capped at 300 s.
+    Without it the pause escalates 60/120/240/300 s.
+  - Waits end on shutdown, and the request is then not sent.
+  - SDK and urllib3 retries are disabled. Retrying belongs to the engine,
+    which treats an ambiguous order as unresolved.
+  - The rates are configurable:
+    - `SINGHQUANT_POLYGON_REQUESTS_PER_MINUTE`, default 5;
+    - `SINGHQUANT_ALPACA_REQUESTS_PER_MINUTE`, default 150.
+- **Tests:**
+  - `tests/test_fourth_pass_ratelimit.py` (28): window, Retry-After, escalation,
+    parsing, shutdown, thread safety, and 429 handling for both SDKs against a
+    local server;
+  - `test_a_429_seen_by_one_strategy_pauses_the_other_strategy_on_the_same_key`.
+- **Limitations:**
+  - **The 5/min figure is not a verified subscription limit:** confirm it for
+    the key in use.
+  - The limiter is per process. A second process on the same key (for
+    example a manual run) is not paced against it.
+
+#### F-06 High: reconciliation happened once at startup; entries were not gated after an outage
+
+- **Discovered by:** code.
+- **Status:** fixed.
+- **Root cause:** the startup reconciliation gate was never re-armed.
+- **Consequences:** after an outage, new entries could be sized against
+  orders or positions that changed while the bot was blind.
+- **Files:** `strategies/common.py`, `core/execution.py`.
+- **Correction:**
+  - Every cycle reconciles open orders and compares held positions with the
+    broker.
+  - Any outage, unverifiable order or failed position lookup re-arms the gate:
+    "broker reconciliation pending (since: ...)".
+  - New entries stay blocked until a later cycle establishes both. Exits are
+    never gated.
+  - While the market is closed, a reachable broker is reconciled so that the
+    status does not read "pending" all weekend.
+- **Tests:**
+  - `test_start_during_an_outage_stays_alive_and_reconciles_when_back`;
+  - `test_broker_down_market_data_up`;
+  - `test_intermittent_connectivity_flapping`;
+  - `test_two_strategies_sharing_one_account_ride_out_an_outage_without_cross_contamination`.
+- **Limitations:** policy P-1 applies: one unresolved order blocks **all**
+  new entries of that strategy, not just its symbol.
+
+#### F-07 High: unverifiable orders auto-released after 48 h; a bare 404 meant "not found"
+
+- **Discovered by:** code.
+- **Status:** fixed.
+- **Root cause:**
+  - `UNRESOLVED_ORDER_MAX_AGE_HOURS` released any order older than 48 h.
+  - `_is_not_found` accepted any 404.
+- **Consequences:**
+  - A long outage could release an order the broker had filled, freeing its
+    budget reservation and allowing a duplicate.
+  - A proxy or gateway 404 could close a live order.
+- **Files:** `core/execution.py`, `core/portfolio.py`
+  (`release_order_manually`), `tools/reconcile_order.py` (new).
+- **Correction:**
+  - Age never releases an order.
+  - Stale unresolved orders are alerted after 1 h, then every 6 h.
+  - "Not found" requires Alpaca code 40410000 or "order not found" / "order
+    does not exist".
+  - A human releases an order with `tools/reconcile_order.py`. It is a dry
+    run by default, and it refuses if the broker's filled quantity differs
+    from what is booked. Each release is journaled as `released_manual`.
+- **Tests:**
+  - `test_bare_http_404_does_not_close_an_order`;
+  - `test_alpaca_coded_not_found_closes_an_acknowledged_order`;
+  - `test_unresolved_order_keeps_its_budget_reservation_through_a_long_outage`;
+  - the release-tool tests (3).
+
+  Existing test `test_second_pass.py::test_s04_...` was renamed to
+  `..._keeps_blocking_however_old_the_order`. This is a deliberate policy
+  reversal.
+- **Limitations:** an order the broker truly lost needs an operator.
+
+#### F-08 High: with market data down, held positions had no stop loss
+
+- **Discovered by:** code + reproduced.
+- **Status:** fixed.
+- **Root cause:** without a bar, `trade_ticker` returned "no-data" before any
+  exit check.
+- **Consequences:** a Polygon outage disabled stop losses and kill-switch
+  exits while the broker still answered.
+- **Files:** `strategies/common.py` (`_protective_exit_without_data`).
+- **Correction:**
+  - A held position with a broker-validated quote (`evaluate_risk` already
+    substitutes an independent broker quote for a missing mark) still gets
+    its stop loss on our entry price, and the confirmed kill switch.
+  - Without a bar nothing else happens: no entry, no model decision, no
+    discretionary exit.
+- **Tests:**
+  - `test_market_data_down_broker_up_keeps_protective_exits`;
+  - `test_kill_switch_confirmed_on_broker_quotes_while_market_data_is_down`.
+- **Limitations:** valuation uses the broker's last trade price, which is
+  not a consolidated quote.
+
+#### F-09 Low/Medium: optional services cost broker requests, flooded logs and leaked the webhook URL
+
+- **Discovered by:** code.
+- **Status:** fixed.
+- **Root cause:**
+  - The Discord heartbeat called `get_account` every cycle even when Discord
+    was not configured.
+  - It warned on every call, and a failure message could include the webhook
+    URL.
+  - SearXNG was retried every cycle.
+  - A failed sentiment lookup was cached as 0.0 for the whole day.
+- **Consequences:**
+  - Wasted broker quota and log noise.
+  - A secret in the logs.
+  - A transient sentiment failure pinned for the day.
+- **Files:** `data/discord_notifier.py`, `strategies/{stable,risky1,risky2}.py`
+  (`notify_enabled`), `data/macro_fetcher.py`, `data/sentiment_fetcher.py`.
+- **Correction:**
+  - `notify_enabled` skips the lookup.
+  - The "not configured" notice is logged once. Failures are throttled and
+    log the exception type only.
+  - SearXNG retries after 5 minutes. Sentiment retries after 15 minutes.
+- **Tests:** `tests/test_fourth_pass_ops.py` (6 optional-service tests) and
+  `test_cycle_with_discord_fred_and_searxng_all_unavailable`.
+- **Limitations:** policy P-3 applies: a macro failure still returns CLEAR,
+  which is the existing behaviour.
+
+#### F-10 Medium: the kill switch closed positions before persisting the halt
+
+- **Discovered by:** code.
+- **Status:** fixed.
+- **Root cause:** `set_halted` ran after `close_all_strategy_positions`.
+- **Consequences:** a crash or outage mid-liquidation could restart an
+  un-halted strategy that re-entered.
+- **Files:** `strategies/common.py` (`fire_kill_switch`).
+- **Correction:**
+  - The halt is persisted first.
+  - Every later cycle, including after a restart, retries the follow-up
+    liquidation.
+  - An ambiguous sale is found by client order id instead of being sent
+    again.
+- **Tests:**
+  - `test_kill_switch_liquidation_interrupted_by_an_outage_completes_after_restart`;
+  - `test_kill_switch_confirmation_survives_a_broker_outage_and_fires_after_it`;
+  - `test_recovery_during_the_outage_cancels_the_pending_confirmation`.
+- **Limitations:**
+  - M-4 is still open: the kill switch does not cancel this strategy's open
+    buy orders.
+  - The confirmation streak spans an outage (policy P-6).
+
+#### F-11 High: partial fills booked at the wrong price; bookings not idempotent; invalid numbers accepted
+
+- **Discovered by:** reproduced. On `c99c4d0`, 2 @ 100 then 3 @ 110 booked
+  $518.00 at $103.60 instead of $530.00 at $106.00.
+- **Status:** fixed.
+- **Root cause:**
+  - The increment was priced at the cumulative average instead of the
+    incremental price.
+  - No compare-and-set existed between reading an order and booking it.
+  - Broker numbers were not validated.
+- **Consequences:**
+  - Wrong cost basis and realized P&L on every multi-fill order.
+  - Double booking under concurrent or repeated reconciliation.
+  - NaN in the ledger.
+- **Files:** `core/execution.py`, `core/portfolio.py` (`apply_fill`:
+  `BEGIN IMMEDIATE`, `expected_filled_qty` compare-and-set,
+  `FillAlreadyApplied`, finite checks).
+- **Correction:**
+  - Increment price = (cum_qty × cum_avg − booked_qty × booked_avg) / Δqty.
+  - Contradictory or decreasing cumulative reports leave the order open as
+    `inconsistent_fill`.
+  - Unreadable numbers book nothing.
+- **Tests:**
+  - `tests/test_fourth_pass_fills.py` (22), including 6 concurrent threads and
+    a stale snapshot;
+  - `test_restart_between_partial_fills_books_each_increment_once`.
+- **Limitations:** an `inconsistent_fill` order needs an operator
+  (`tools/reconcile_order.py`).
+
+#### F-12 Low: VIX fetched on every call, values unvalidated
+
+- **Discovered by:** code.
+- **Status:** fixed.
+- **Files:** `models/regime_detector.py`.
+- **Correction:**
+  - A successful VIX is cached for 30 minutes.
+  - A failure is retried after 5 minutes.
+  - Non-finite or non-positive values are rejected.
+  - A stale VIX is never served beyond 30 minutes (policy P-4).
+- **Tests:**
+  - `test_vix_cached_on_success_and_failure_backs_off`;
+  - `test_vix_rejects_invalid_values`.
+
+#### F-13 Medium: retraining published models trained on incomplete data; accuracy None raised
+
+- **Discovered by:** code.
+- **Status:** fixed.
+- **Root cause:**
+  - A ticker whose download failed was silently dropped from training.
+  - `print(f"{accuracy: .2%}")` raised `TypeError` after publishing when there
+    was no test split.
+  - One strategy's failure aborted the other's retrain.
+- **Files:** `models/train.py` (`training_completeness`, `_fmt_accuracy`),
+  `models/retrain.py`, `data/polygon_fetcher.py`.
+- **Correction:**
+  - Publish only when every configured ticker has at least
+    `MIN_TRAINING_ROWS_PER_TICKER` (200) usable rows. Otherwise the previous
+    verified model stays in place.
+  - Retraining is per strategy, isolated, and returns a result per strategy.
+  - Historical fetch skips a failing ticker and stops on shutdown.
+- **Tests:**
+  - `test_incomplete_training_data_publishes_nothing_and_keeps_the_model`;
+  - `test_training_completeness_rules`;
+  - `test_accuracy_none_does_not_raise_after_publish`;
+  - `test_one_strategy_failing_does_not_stop_the_other_retrain`;
+  - `test_historical_fetch_skips_a_failing_ticker_and_stops_on_shutdown`.
+
+  `test_infra_models.py::test_train_and_save_publishes_with_metadata` now
+  trains on every ticker.
+- **Limitations:**
+  - Policy P-2 applies: the 200-row rule is a new gate.
+  - M-7 (a promotion gate on model quality) is still open.
+
+#### F-14 Low: a database locked at startup killed the strategy thread
+
+- **Discovered by:** code.
+- **Status:** fixed.
+- **Correction:**
+  - `ensure_strategy_state` at startup retries classified storage-busy errors
+    with backoff.
+  - A storage-busy error inside a cycle is DEGRADED, not a fault.
+  - The storage outage is closed again once cycles complete (see F-17).
+- **Tests:** `test_database_locked_by_a_backup_degrades_and_recovers`.
+
+#### F-15 Medium: setup.sh broke in uv venvs; the pinned non-RL install needed the torch index; env files reached the image
+
+- **Discovered by:** code + reproduced in a fresh uv venv + Docker build.
+- **Status:** fixed.
+- **Root cause:**
+  - `python -m pip` fails in a pip-less uv venv.
+  - `--pinned` without `--with-rl` still installed torch and kept
+    `--extra-index-url download.pytorch.org`. When that host is unreachable,
+    pip retried it for every package.
+  - `.dockerignore` and `.gitignore` excluded `.env` but not
+    `.env.production` and similar.
+- **Files:** `setup.sh`, `.dockerignore`, `.gitignore`.
+- **Correction:**
+  - pip is bootstrapped inside a venv only (`ensurepip`, else
+    `uv pip install pip`). System Python is refused.
+  - The non-RL pinned install filters the RL pins and the torch index.
+  - `.env.*` and `*.env` are excluded, except `.env.example`.
+- **Tests:**
+  - `test_setup_script_bootstraps_pip_only_inside_a_venv`;
+  - `test_secret_env_files_never_reach_the_image_or_git`;
+  - a manual run in a fresh uv venv;
+  - a variant image build (x86_64, no RL), see `FOURTH_PASS_VALIDATION.md` §7.
+- **Limitations:** the real Dockerfile's `--with-rl` path was not built here,
+  because download.pytorch.org is unreachable from this environment.
+
+#### F-16 Low: the dashboard showed DEGRADED and FAULT as "Disconnected"
+
+- **Discovered by:** code.
+- **Status:** fixed.
+- **Files:** `dashboard/status.py` (new), `dashboard/streamlit_app_v2.py`,
+  `tools/healthcheck.py`.
+- **Correction:**
+  - A pure status mapping: DEGRADED is alive. A FAULT stays "FAULT" even when
+    stale.
+  - The healthcheck report gains `degraded` and `fault` fields.
+- **Tests:**
+  - `test_dashboard_shows_degraded_and_fault_instead_of_disconnected`;
+  - `test_healthcheck_degraded_is_alive_and_fault_goes_unhealthy_when_stale`.
+
+  `test_infra_lifecycle.py::test_liveness_and_readiness_are_reported_separately`
+  expects the new keys.
+- **Limitations:** the Streamlit page itself was not rendered in a browser.
+
+#### F-17 Low: status flipped RUNNING/DEGRADED every cycle during a market-data outage; storage outages never closed
+
+- **Discovered by:** found by tool (`tools/outage_simulation.py --scenario
+  data-only`).
+- **Status:** fixed.
+- **Root cause:**
+  - In-cycle progress heartbeats always wrote RUNNING, while the end of the
+    cycle wrote DEGRADED.
+  - The `storage` and `external service` health trackers opened by
+    `run_forever` were never marked recovered.
+- **Consequences:**
+  - A flickering dashboard during a Polygon outage.
+  - After a recovered database lock, the open tracker would have kept
+    in-cycle status DEGRADED.
+- **Files:** `strategies/common.py`.
+- **Correction:**
+  - Progress heartbeats write DEGRADED while any service is failing.
+  - A completed cycle closes the storage and external-service trackers and
+    logs "RECOVERED".
+- **Tests:**
+  - `test_status_stays_degraded_through_a_market_data_outage`, which fails
+    without the fix;
+  - the strengthened `test_database_locked_by_a_backup_degrades_and_recovers`.
+
+#### Test-harness safety (not a product defect)
+
+The first version of a dashboard test imported `streamlit_app_v2.py`. That
+module calls `get_api("stable").get_account()` at import time, so the test
+made **three connection attempts to paper-api.alpaca.markets with
+placeholder keys**. The environment's proxy refused all three, and no
+credential existed to send.
+
+Earlier, the existing suite already attempted fred.stlouisfed.org on every
+run through `get_vix`.
+
+Corrections:
+- The logic moved into `dashboard/status.py`.
+- `tests/conftest.py` now refuses every non-loopback connection and removes
+  proxy variables.
+
+Since then, full-suite runs show no outbound attempts.
+
+### 15.3 Regression evidence
+
+| | Result |
+|---|---|
+| Baseline at `c99c4d0` | 310 passed, 0 skipped |
+| Final, pinned Python 3.11 venv (no torch) | **418 passed, 0 skipped, 0 deselected** (108 new tests in six files) |
+| Unpinned core install (`setup.sh` in a fresh uv venv; pandas 3.1.2, numpy 2.4.6) | all pass except the pre-existing RL test that needs gymnasium (see validation §6) |
+| Variant image, x86_64, no RL, `--network none` | 396 passed, 1 failed (gymnasium not installed), 1 skipped (needs a git checkout) |
+| Pre-fix reproductions | 12/16 outage tests fail on `c99c4d0`; partial-fill cost $518.00 vs $530.00 |
+
+### 15.4 Rejected and unverified hypotheses
+
+These are detailed in `FOURTH_PASS_VALIDATION.md` §4. In short:
+
+- **Rejected:**
+  - "The watchdog timeout is too short." The timeout was right: the thread
+    was silent, not slow.
+  - "The SQLite database was corrupted." Both integrity checks passed.
+  - "An order was duplicated or lost." Every position matched the broker,
+    and no order was open.
+  - "A memory problem." `OOMKilled=false`.
+- **Unverified:**
+  - Which provider returned the 18 HTTP 429s. Polygon is the most likely,
+    because its 5/min free tier was shared by both strategies, sentiment and
+    risk metrics, with immediate client retries. This needs the raw log
+    lines, whose URLs name the host.
+  - Whether the two strategies hit the watchdog in the order inferred. This
+    also needs the raw logs.
+
+### 15.5 Policy decisions for the owner (conservative defaults implemented)
+
+| ID | Decision | Default implemented | Alternative |
+|---|---|---|---|
+| P-1 | Scope of the reconciliation gate | An unresolved or unverifiable order blocks **all** new entries of its strategy. A legacy order row with neither broker id nor client id blocks until released manually | Block only that symbol |
+| P-2 | Training completeness | Publish only if every configured ticker has ≥ 200 usable rows | A minimum fraction of tickers |
+| P-3 | Macro (SearXNG) failure | Returns CLEAR (unchanged behaviour), retried after 5 min | Treat as CAUTION |
+| P-4 | Stale VIX | Never served beyond 30 min. After that, None (no VIX gate) | Serve the last value with a staleness flag |
+| P-5 | `MAX_POSITION_SIZE` | A sizing target, not a fill cap: slippage can exceed it slightly (the Dec 18 AAPL, MSFT and DIA fills) | Enforce on fills |
+| P-6 | Kill-switch confirmation across an outage | The pending streak is kept through an outage, neither advanced nor reset. The confirming reading after it is broker-corroborated | Reset the streak after an outage |
+| P-7 | Docker restart policy | Use the repository's `restart: unless-stopped`. run.py bounds its own restarts | A Docker-side `on-failure:N` cap (see validation §8) |
+
+### 15.6 Remaining risks after the fourth pass
+
+- **Nothing here was run against Alpaca, Polygon, the Acer V7 or ARM64.**
+  All outage behaviour is from simulation with fakes.
+- The 5/min Polygon rate and the 150/min Alpaca rate are assumptions.
+- `harden_client` and `get_client` depend on private SDK internals. They are
+  guarded, but an SDK upgrade will stop the bot until reviewed.
+- A genuinely hung main thread, or an OS-level DNS stall longer than the
+  timeouts, is still handled only by the watchdog exit. Plain Docker does not
+  restart an *unhealthy* container.
+- Still open from earlier passes:
+  - H-3: kill-switch tightness sign-off;
+  - H-4: reset-tool default;
+  - M-4: the kill switch does not cancel open orders;
+  - M-5: late-fill P&L is missing from `trades`;
+  - M-7: the retrain promotion gate.
+
+---
+
 ## Appendix A: analysis scripts used on the export
 
 ```python

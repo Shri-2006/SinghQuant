@@ -70,8 +70,109 @@ Existing tests changed (the intent is kept and the reason is documented in each 
   now also accepts `entry-blocked`, the stricter F-06 gate. It still asserts that no
   duplicate order is sent.
 
-## Next
+## Milestone 2: rate limiting, timeouts, manual order release, optional services
 
-Polygon limiter and timeouts, sentiment and VIX caching, optional-service noise, the
-manual order-release tool, retraining completeness gate, `setup.sh` pip bootstrap,
-`.dockerignore`, healthcheck and dashboard states, the remaining scenario tests, and docs.
+- **F-04/F-05 for market data:** the Polygon client gets real pool timeouts, no
+  urllib3 retries, and the shared limiter (5/min by default, configurable).
+  `get_client` is cached per key, and sentiment and risk metrics use it.
+- **F-07:** `tools/reconcile_order.py` is a dry run by default. It refuses a
+  release when the broker shows an unbooked fill, and journals each release
+  as `released_manual`.
+- **F-09:** Discord no longer calls `get_account` when unconfigured. The
+  "not configured" notice is logged once, failures are throttled, and the
+  webhook URL is never logged.
+- **F-09/F-12:** SearXNG and sentiment retry later instead of every cycle or
+  never; the RSS fetch has a timeout; VIX is cached and validated.
+
+Tests: 392 passed.
+
+## Milestone 3: model publication gate, Dec 18 fixture
+
+- **F-13:** a model is published only with complete training data (every
+  ticker ≥ 200 rows). Retraining is isolated per strategy, and
+  `accuracy=None` is fixed.
+- **Dec 18 ledger replay:** reproduces the persisted cash budgets (stable
+  exactly; risky1 to 1e-4) and the sizing.
+
+Tests: 402 passed.
+
+## Milestone 4: tooling and observability
+
+- **F-15:** `setup.sh` bootstraps pip inside uv venvs, and the non-RL pinned
+  install drops the RL pins and the torch index. `.env.*` is kept out of
+  images and git.
+- **F-16:** the healthcheck reports `degraded` and `fault`, and the dashboard
+  shows DEGRADED and FAULT.
+- **Test-suite guard:** `tests/conftest.py` refuses every non-loopback
+  connection. Before it existed, one early dashboard test attempted three
+  connections to paper-api.alpaca.markets with placeholder keys; the proxy
+  refused all three.
+- **Docker:** a variant image was built (x86_64, without RL, using this
+  environment's proxy CA during the build only). The suite inside it, with
+  `--network none`, gave 396 passed, 1 failed (RL test, no gymnasium) and
+  1 skipped (needs a git checkout). Env files were absent from `/app`.
+
+Tests: 406 passed.
+
+## Milestone 5: scenario tests, simulation CLI, documentation
+
+- **Scenario tests:** `tests/test_fourth_pass_scenarios.py` adds 12 tests:
+  - kill switch vs outage;
+  - interrupted liquidation and restart;
+  - restart between partial fills;
+  - post-outage discrepancy;
+  - two strategies sharing one account and key;
+  - optional services down;
+  - steady DEGRADED status;
+  - the CLI itself.
+- **Simulation CLI:** `tools/outage_simulation.py` runs the real loop and
+  watchdog against fakes, with no network and a temporary database.
+- **F-17 (found by the CLI):** status flapped RUNNING/DEGRADED during a
+  market-data outage, and storage outages were never closed. Both are fixed.
+- **Documents:** `ENGINEERING_AUDIT.md` §15, `FOURTH_PASS_VALIDATION.md`
+  (16 sections), and the `docs/DEPLOYMENT.md` operating notes.
+
+Tests: **418 passed, 0 skipped, 0 deselected.**
+
+## Status
+
+**Current task:** final self-review, final suite run, push.
+
+**Confirmed findings:** F-01 to F-17 (`ENGINEERING_AUDIT.md` §15.2).
+
+- Critical: F-01.
+- High: F-02 to F-08 and F-11.
+- Medium: F-10, F-13 and F-15.
+- Low: F-09, F-12, F-14, F-16 and F-17.
+
+**Changes completed:** all 17 findings are fixed, with regression tests. No
+strategy, feature, threshold, budget or schema change.
+
+**Tests performed:**
+
+- The pinned suite: 418 passed.
+- The unpinned core install: 405 passed, 1 failed and 2 collection errors,
+  all from optional RL and backtest extras that the core install omits.
+- The variant image: see milestone 4.
+- Pre-fix reproductions on `c99c4d0`.
+
+**Outstanding (owner or physical host):**
+
+- Build the real `--with-rl` image.
+- Validate on the Acer V7: tests in the image, the supervised session, and
+  the network drill (`FOURTH_PASS_VALIDATION.md` §10–11).
+- ARM64 build and tests.
+- Confirm the real API rate limits.
+- Decide policies P-1 to P-7.
+- Still open from earlier passes: H-3, H-4, M-4, M-5, M-7.
+
+**Known limitations:**
+
+- Nothing has run against Alpaca, Polygon, the Acer or ARM64.
+- The 429 provider is unverified.
+- The SDK hardening relies on private attributes, guarded so the bot refuses
+  to run if they change.
+
+**Recommended next action:** on the Acer, run `FOURTH_PASS_VALIDATION.md` §10
+steps 1–6, then one supervised paper session and the §11.2 drill, before any
+unattended run.

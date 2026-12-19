@@ -226,7 +226,8 @@ INTERNAL_FAULT_BACKOFF_MAX_SECONDS = 600  # an internal fault retries at most th
 
 # Fourth pass F-04: every external request has a connect and a read timeout. The
 # Alpaca SDK (alpaca-trade-api 3.0.0) sets NONE, so a stalled connection could
-# block a strategy thread forever; core/broker_client.py installs these.
+# block a strategy thread forever. paper_trading/alpaca_paper.py (GuardedSession)
+# and data/polygon_fetcher.py (the client's urllib3 pool) install these.
 BROKER_CONNECT_TIMEOUT_SECONDS = 10
 BROKER_READ_TIMEOUT_SECONDS = 30
 MARKET_DATA_CONNECT_TIMEOUT_SECONDS = 10

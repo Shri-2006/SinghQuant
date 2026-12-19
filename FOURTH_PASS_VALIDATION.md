@@ -289,7 +289,8 @@ Behaviour changes, by area:
   healthcheck `degraded`/`fault`; the dashboard shows DEGRADED and FAULT.
 - **Unchanged:** strategy logic, features, labels, hyperparameters, risk
   thresholds, budgets, position sizes and the watchdog timeout. No schema
-  change (`SCHEMA_VERSION` stays 1).
+  change in the fourth pass (`SCHEMA_VERSION` stayed 1). Owner policy P-8
+  later raised it to 2 (additive; see §13).
 
 ---
 
@@ -642,9 +643,9 @@ docker run --rm --network none singhquant:local python -m pytest tests/ -q -p no
 
 Expected at `0ea5f1b`: `437 passed, 1 skipped`. The skip is
 `test_infra_compose.py`, "not a git checkout". With the independent-review fixes
-(branch `claude/independent-review-fixes`) the expected result is `537
-passed, 1 skipped`. This count is inferred from the pinned venv (538 passed)
-and has not yet been observed in an image. Anything else is a finding: keep the output.
+and owner policies P-8 and P-9 (branch `claude/independent-review-fixes`)
+the expected result is `576 passed, 1 skipped`. This count is inferred from
+the pinned venv (577 passed) and has not yet been observed in an image. Anything else is a finding: keep the output.
 
 **4. Smoke test and outage simulations inside the image, without network:**
 
@@ -657,8 +658,10 @@ docker run --rm --network none singhquant:local python -m tools.outage_simulatio
 
 Each must end with `RESULT: PASS` (exit code 0).
 
-**5. Check the backed-up database with the new code** (read-only check; no
-schema change in this pass):
+**5. Check the backed-up database with the new code.** The check is
+read-only and never migrates. A backup taken from the current Acer code
+reports `schema 1 (code expects 2)`; that is expected. The `migrate` service
+upgrades the live database to version 2 at step 6, after this backup (§13).
 
 ```bash
 docker run --rm --network none -v "$PWD/database/backups:/b" singhquant:local python -m tools.db_maintenance check --db /b/$(ls -t database/backups | head -1)
@@ -884,6 +887,16 @@ To resolve problems:
      ```
   3. If the broker shows **more** filled than booked, do not release. The
      engine books it on the next successful lookup.
+- **A disputed fill** (`inconsistent_fill`, policy P-8): the broker's report
+  contradicts what is booked. You see `FILL DISPUTE #N` in
+  `tools.reconcile_order` and a `FILL DISPUTE UNRESOLVED` alert after 1 h.
+  - The engine ends the dispute by itself when the broker's figures agree with
+    the ledger.
+  - Otherwise follow `docs/DEPLOYMENT.md`, "Resolving a disputed fill":
+    `tools.reconcile_order disputes`, then
+    `resolve ... --operator ... --note ...` as a dry run, then with
+    `--confirm`.
+  - A release is always refused for a disputed order.
 - **A vanished position:** `LEDGER DISCREPANCY`. Follow `docs/DEPLOYMENT.md`
   and `tools/reconcile_position.py` (write-off or clear, on `--confirm`
   only).
@@ -901,49 +914,55 @@ MODE, or market closed).
 
 ## 13. Rollback instructions
 
-The database schema is unchanged by this pass (`SCHEMA_VERSION` 1). Rolling
-back the code does not require a database restore.
+The fourth pass itself did not change the schema. Owner policy P-8 did. On
+`claude/independent-review-fixes`, `SCHEMA_VERSION` is **2**: two new tables
+(`fill_disputes`, `fill_dispute_evidence`) and their indexes, created by the
+`migrate` service in one transaction. No existing column or row is changed.
+
+**What this means for a rollback:**
+- Code with schema version 1 refuses a version-2 database with `SchemaTooNew`
+  and does not start. That covers the Acer's current commit (based on
+  `acer-integration-fixes`) and the fourth-pass tip `0ea5f1b`.
+- There is no down-migration. Dropping the two tables would destroy the audit
+  record of every fill dispute, so it is deliberately not provided.
+- Rolling back the code therefore means restoring the pre-deployment backup
+  (§10 step 1).
+- The migration happens when `docker compose up -d` runs the `migrate`
+  service (§10 step 6). It also happens when anything from this branch
+  imports `core.logger` without `SINGHQUANT_NO_AUTO_MIGRATE=1`, for example
+  `tools.reconcile_order` or `tools.reconcile_position`. Take the backup
+  before running any of them against the live database.
+
+Prefer fixing forward on this branch when the problem allows it.
+
+To roll back:
 
 ```bash
 docker compose down                                    # clean SIGTERM stop of every service
+docker compose run --rm --no-deps migrate python -m tools.db_maintenance checkpoint   # must print busy=0
+mv database/trades.db database/trades.db.after-fourth-pass
+rm -f database/trades.db-wal database/trades.db-shm
+cp database/backups/pre-fourth-pass-YYYY-MM-DD-HHMM.db database/trades.db
 git checkout "$(cat ~/singhquant-pre-fourth-pass-commit.txt)"
 docker compose build
 docker compose up -d
 ```
 
-Before rolling back, check for rows whose new statuses the old code does not
-know:
+The checkpoint must run before `git checkout`, while the image still
+understands version 2.
 
-```bash
-docker compose exec -T trading_bots python - <<'EOF'
-import os, sqlite3
-c = sqlite3.connect(f"file:{os.environ['SINGHQUANT_DB_PATH']}?mode=ro", uri=True)
-print(c.execute("SELECT id, strategy, symbol, status FROM orders WHERE status IN ('inconsistent_fill','released_manual')").fetchall())
-EOF
-```
+`database/trades.db.after-fourth-pass` keeps everything recorded after the
+backup:
+- orders and fills;
+- ledger events;
+- fill disputes with their evidence and resolutions.
 
-How the old code treats them:
+The restored ledger knows none of it. Before the old code trades, compare it
+with the broker (§12) and correct it with `tools/reconcile_position.py`.
+Never copy rows from the newer file into the older one by hand.
 
-- **`released_manual`:** the old code treats it as open and looks it up at the
-  broker again. Because a release requires the broker's filled quantity to
-  equal the booked quantity, this books nothing new. The old 48 h rule then
-  releases it.
-- **`inconsistent_fill`:** stays open under the old code too.
-- **Heartbeat statuses DEGRADED and FAULT:** shown by the old dashboard as
-  "Disconnected" when stale. This is harmless.
-
-To restore the database as it was before the deployment, stop everything and
-restore the backup from §10 step 1:
-
-```bash
-docker compose down
-mv database/trades.db database/trades.db.after-fourth-pass
-rm -f database/trades.db-wal database/trades.db-shm
-cp database/backups/pre-fourth-pass-YYYY-MM-DD-HHMM.db database/trades.db
-```
-
-Rolling back reintroduces the December 18 failure mode: a long outage ends
-in watchdog exits.
+Rolling back reintroduces the December 18 failure mode (a long outage ends
+in watchdog exits) and every issue fixed on this branch.
 
 ---
 

@@ -268,44 +268,162 @@ the default `trades.db` on import, by design. That empty file made
 `test_smoke_imports_pass_without_network_or_credentials` fail once. I
 identified the cause, removed the file and reran; no test creates it.
 
+## Milestone 8: owner policies P-8 and P-9
+
+The owner decided P-8 (contradictory fills) and P-9 (dashboard binding).
+This was after an independent reviewer had re-run the 538 tests and the six
+simulations at `4284799`. Same branch, `claude/independent-review-fixes`.
+History was not rewritten.
+
+**The reviewer's acceptance tests.** `tests/test_owner_policies.py` was
+committed unchanged in `b73ca9b` (sha256 `c47c9a1f7862159d...`).
+
+| Code | Result |
+|---|---|
+| `4284799` | **5 failed, 1 passed**, as expected (the pass is the control) |
+| After P-9 (`ce1f8db`) | 4 failed |
+| After P-8 (`6792f07`) | **6 passed** |
+
+The 22 original probes are unchanged (sha256 `97aad54e74c3f17d...`) and
+pass.
+
+| Commit | What |
+|---|---|
+| `b73ca9b` | the six acceptance tests, unchanged |
+| `ce1f8db` | P-9: dashboard published on `127.0.0.1:8501:8501`; Streamlit still on `0.0.0.0` inside the container; `docs/REMOTE_ACCESS.md` (SSH tunnel, Tailscale, Acer V7, Azure, Oracle); §10 step 6 gated on owner approval and steps 1–5 passing on the physical host; 2 compose tests |
+| `6792f07` | P-8: durable dispute records and append-only evidence; automatic resolution only from consistent broker evidence; an audited manual `resolve` (dry run, operator, note, `--confirm`); release refused for any disputed order; protective exits of settled disputed buys; schema version 2; 28 tests |
+| `d2ccdad` | P-8: a dispute older than 1 h is alerted as `FILL DISPUTE UNRESOLVED` with the resolution procedure, not "release it"; 3 tests |
+| (this commit) | documentation |
+
+**P-8 before and after** (details in `ENGINEERING_AUDIT.md` §15.7):
+
+| Requirement | Before (`4284799`) | After |
+|---|---|---|
+| 1. Matching quantity does not release a price dispute | released; the $2 cost difference disappeared | every release of a disputed order is refused |
+| 2. Not-found, missing price, outage do not erase it | each overwrote `inconsistent_fill` and freed entries | each is added to the evidence; the order stays disputed and blocking |
+| 3. Survives restarts, failures, transitions | only the status column carried it | `fill_disputes` + `fill_dispute_evidence`; tested across four separate interpreters |
+| 4. Automatic recovery | a consistent report ended it, but so did inconclusive ones | only a consistent final report (booked once, same transaction) |
+| 5. Audited manual resolution | none (release only) | `tools.reconcile_order disputes` / `resolve`; dry run by default; operator, note and `--confirm`; original evidence kept; never a write-off |
+| 6. Exits, no duplicates | a disputed buy blocked every sell of the symbol | a settled disputed buy no longer blocks selling the booked shares; a disputed buy that may still fill, or a disputed sell, still blocks; the reservation and compare-and-set rules are unchanged |
+
+**Regression tests.** `tests/test_p8_fill_disputes.py`, 31 tests:
+- Restarts during a dispute, in four separate interpreters.
+- A crash in the middle of a manual resolution: everything rolls back.
+- A race between a manual and an automatic resolution.
+- Every refusal, each leaving every row unchanged.
+- Buy and sell corrections.
+- Protective exits.
+- The alert for a long-running dispute.
+- The version-1 to version-2 migration.
+
+Negative checks:
+- With the P-8 code removed: 25 of the first 28 fail, and the 3 controls
+  pass.
+- With only the exit exemption disabled: the exit test fails.
+- The alert cases fail without the alert change.
+- Two compose tests cover P-9.
+
+Changed tests, both from deliberate changes:
+- Two storage assertions now compare with `SCHEMA_VERSION` instead of the
+  literal 1.
+- The review test that allowed a release matching the booked quantity now
+  expects every release of a disputed order to be refused. That is P-8.
+
+**Schema change and migration risks.** `SCHEMA_VERSION` 1 → 2. It is
+additive: two tables and their indexes, migrated in one transaction by the
+`migrate` service. A scratch version-1 database was migrated, then checked:
+- `check` reports `schema 1 (code expects 2)` before the migration and
+  never migrates;
+- the read-only dashboard raises `SchemaNotReady` until the migration;
+- the code from `4284799` raises `SchemaTooNew` on the migrated file.
+
+There is no down-migration, so a code rollback needs the pre-deployment
+backup (validation §13). Importing `core.logger` from this branch without
+`SINGHQUANT_NO_AUTO_MIGRATE=1` (for example `tools.reconcile_order`) also
+migrates. Take the backup first.
+
+**Results** (pinned venv, Python 3.11.18, no torch):
+- Probes: 22 passed.
+- Acceptance tests: 6 passed.
+- `test_p8_fill_disputes.py`: 31 passed.
+- Full suite: **577 passed**, 0 skipped: 538 earlier + 6 acceptance +
+  2 compose + 31 P-8.
+- No stray `trades.db`.
+- Outage simulations: repeated at `6792f07` and again at `d2ccdad`. All six
+  exit 0 with 5 of 5 checks, no watchdog failure and no order while the
+  broker was unreachable. Maximum heartbeat age against 1800 s, identical
+  both times and to milestone 7:
+
+| Scenario | stable | risky1 |
+|---|---|---|
+| dec18 | 299.1 s | 293.2 s |
+| week | 300.0 s | 300.0 s |
+| flapping | 274.0 s | 287.0 s |
+
+Commands are as in milestone 7, plus
+`python -m pytest tests/test_owner_policies.py tests/test_p8_fill_disputes.py -v -p no:cacheprovider`.
+
+**Unchanged:**
+- strategy signals, budgets, model features, risk thresholds;
+- live-trading safeguards, paper-only defaults;
+- the watchdog (1800 s).
+
+**Not done:**
+- No image built and no container started. `docker compose config` was run
+  on a scratch copy only.
+- Nothing ran on the Acer V7, Azure, Oracle or ARM64, or against a real
+  account.
+- §10 step 6 stays gated.
+
 ## Status
 
-**Current task:** independent review R1 to R7: complete on
-`claude/independent-review-fixes` (`83b651a`). The fourth-pass report for
+**Current task:** owner policies P-8 and P-9: complete on
+`claude/independent-review-fixes` (milestone 8). The fourth-pass report for
 `claude/cool-curie-rv9ccr` (`0ea5f1b`) stands as delivered.
 
 **Confirmed findings:**
 - F-01 to F-18 (`ENGINEERING_AUDIT.md` §15.2): all fixed.
 - R1 to R7 (milestone 7): all fixed.
+- P-8 and P-9 (§15.7): decided by the owner and implemented.
 
-**Tests:** 538 passed in the pinned venv. The six outage simulations pass.
+**Tests:** 577 passed in the pinned venv. The six outage simulations pass.
 
 **Outstanding (owner or physical host):**
 
-- Build the real `--with-rl` image and run the suite inside it. Expected at
-  the final commit: 537 passed, 1 skipped. This has not been verified in an image in
-  this pass.
-- Validate on the Acer V7: tests in the image, the supervised session, and
-  the network drill (`FOURTH_PASS_VALIDATION.md` §10–11). Skip §10 step 6
-  until P-9 is decided.
+- Build the real `--with-rl` image and run the suite inside it. Expected:
+  576 passed, 1 skipped (inferred from the venv; not observed in an image).
+- Validate on the Acer V7 (`FOURTH_PASS_VALIDATION.md` §10–11):
+  - steps 1–5: backup, build, tests in the image, simulations, database
+    check;
+  - only then, and only with owner approval, step 6;
+  - after step 6, confirm `docker compose port dashboard 8501` prints
+    `127.0.0.1:8501`;
+  - the supervised session and the network drill.
 - ARM64 build and tests.
 - Confirm the real API rate limits, and how real Alpaca and Polygon replies
   look under 429 and 5xx.
-- Decide policies P-1 to P-9.
+- Rehearse the disputed-fill procedure (`docs/DEPLOYMENT.md`) on a copy of
+  the database, never on the live one, before relying on it.
+- Decide policies P-1 to P-7.
 - Still open from earlier passes: H-3, H-4, M-4, M-5, M-7.
 
 **Known limitations:**
 
-- Nothing has run against Alpaca, Polygon, the Acer, Docker in this pass, or
-  ARM64.
-- The broker behaviour in R1 to R6 is from FakeAlpaca, and the Polygon
-  replies in R7 are from a local server.
+- Nothing has run against Alpaca, Polygon, the Acer, Azure, Oracle, Docker
+  (beyond `compose config`) in this pass, or ARM64.
+- Broker behaviour, including every dispute path, is from FakeAlpaca. How
+  real Alpaca reports price corrections and late fills is not verified.
+- The manual resolution trusts the operator's reading of the broker's fill
+  record. It checks that reading against the last recorded broker report,
+  but it cannot fetch the broker's fill activities itself.
+- Schema version 2 has no down-migration (see validation §13).
 - The SDK hardening relies on private attributes, guarded so the bot refuses
   to run if they change.
 
 **Recommended next action:**
-1. Review the seven R commits.
-2. Decide P-8 and P-9.
-3. On the Acer, run `FOURTH_PASS_VALIDATION.md` §10 steps 1–5 from this
+1. Review commits `b73ca9b`, `ce1f8db`, `6792f07`, `d2ccdad` and the
+   documentation commit.
+2. On the Acer, run `FOURTH_PASS_VALIDATION.md` §10 steps 1–5 from this
    branch.
+3. Owner approval for step 6.
 4. Run one supervised paper session before any unattended run.

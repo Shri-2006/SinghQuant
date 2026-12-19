@@ -1431,8 +1431,8 @@ These are detailed in `FOURTH_PASS_VALIDATION.md` §4. In short:
 | P-5 | `MAX_POSITION_SIZE` | A sizing target, not a fill cap: slippage can exceed it slightly (the Dec 18 AAPL, MSFT and DIA fills) | Enforce on fills |
 | P-6 | Kill-switch confirmation across an outage | The pending streak is kept through an outage, neither advanced nor reset. The confirming reading after it is broker-corroborated | Reset the streak after an outage |
 | P-7 | Docker restart policy | Use the repository's `restart: unless-stopped`. run.py bounds its own restarts | A Docker-side `on-failure:N` cap (see validation §8) |
-| P-8 | Unbookable or contradictory broker fill (independent review R2) | The order stays open as `inconsistent_fill`, books nothing and blocks new entries of its strategy until a consistent broker report arrives. The release tool refuses it whenever the broker shows a filled quantity other than the booked one (that fill would be lost) | A documented manual resolution procedure (adjust the ledger from the broker's activity record, then release) |
-| P-9 | Dashboard binding and §10 step 6 (independent review) | Not changed in the repository. Step 6 is marked "do not run yet": `docker compose up -d` starts the trading services, and `8501:8501` publishes the dashboard on all interfaces, against the Acer's loopback binding and SSH tunnel | Change the mapping to `127.0.0.1:8501:8501` and re-enable step 6 |
+| P-8 | Unbookable or contradictory broker fill (independent review R2) | **Decided by the owner and implemented (`6792f07`, see §15.7).** The strategy-wide entry block is kept. A dispute has a durable record with the original evidence and an append-only evidence log. Nothing but consistent broker evidence or an audited operator resolution ends it; the release tool refuses a disputed order outright | (decided) |
+| P-9 | Dashboard binding and §10 step 6 (independent review) | **Decided by the owner and implemented (`ce1f8db`, see §15.7).** The compose file publishes `127.0.0.1:8501:8501`; Streamlit still listens on `0.0.0.0` inside the container. Access is by SSH tunnel or Tailscale (`docs/REMOTE_ACCESS.md`). §10 step 6 runs only with owner approval after steps 1–5 pass on the physical host | (decided) |
 
 ### 15.6 Remaining risks after the fourth pass
 
@@ -1450,6 +1450,152 @@ These are detailed in `FOURTH_PASS_VALIDATION.md` §4. In short:
   - M-4: the kill switch does not cancel open orders;
   - M-5: late-fill P&L is missing from `trades`;
   - M-7: the retrain promotion gate.
+
+### 15.7 Owner policies P-8 and P-9 (decided 2026-12-19)
+
+Branch `claude/independent-review-fixes`. The owner decided both policies
+after an independent reviewer had re-run the 538 tests and the six outage
+simulations at `4284799`. The reviewer also supplied six acceptance tests
+(`tests/test_owner_policies.py`, committed unchanged in `b73ca9b`, sha256
+`c47c9a1f7862159d...`). Run unchanged on `4284799`: **5 failed, 1 passed**
+(the passing one is the control). After the two commits below: **6 passed**.
+
+#### P-8: contradictory fills (`6792f07`)
+
+The defect the acceptance tests showed, on `4284799`:
+- A price dispute (2 shares booked at $100, then a final report at $101) was
+  released by `release_order_manually` because the quantities matched. The
+  $2 difference disappeared.
+- A later broker "order not found", a report without a price, or a timeout
+  followed by "not found" overwrote the disputed status. That erased the
+  only trace of the discrepancy and freed the strategy's entries.
+
+The policy as implemented:
+
+1. **Entry blocking is unchanged.** A disputed order (`inconsistent_fill`)
+   blocks every new entry of its strategy.
+2. **A dispute has a record of its own.** `fill_disputes` holds the booked
+   figures and the broker's figures at the moment of the dispute (the
+   original evidence). `fill_dispute_evidence` is an append-only log of every
+   later observation: `broker_report`, `not_found`, `lookup_failed`,
+   `operator`. A consecutive identical observation increments `times_seen`
+   instead of adding a row, so an outage cannot flood the table. One open
+   dispute per order is enforced by a unique partial index.
+3. **Only two ways out.**
+   - *Automatic (`resolved_auto`).* The broker reports a final status whose
+     quantity and average price agree with what is booked (within the
+     existing price-revision tolerance), or a consistent fill that can be
+     booked now. It is booked once, in the same transaction that closes the
+     dispute. A RECONCILE `dispute_resolved` journal row is written.
+   - *Manual (`resolved_manual`).* `python -m tools.reconcile_order resolve`
+     (procedure in `docs/DEPLOYMENT.md`, "Resolving a disputed fill").
+   `update_order` cannot set or leave the disputed status (it has to go
+   through `mark_disputed`), and `release_order_manually` refuses a disputed
+   order whatever quantity is given. Not-found, missing price, lookup
+   failures and restarts add evidence and leave the order disputed.
+   After an hour, a dispute raises a `FILL DISPUTE UNRESOLVED` alert (repeated
+   every 6 h). It points to the resolution procedure, not to a release
+   (`d2ccdad`).
+4. **The manual resolution is audited and never a write-off.**
+   - It is a dry run unless `--confirm` is given, and it needs `--operator`
+     and `--note`.
+   - The operator states the order's final status, quantity and average
+     price from the broker's own fill record.
+   - The figures must match the last recorded broker report. If the broker
+     has since corrected them, `--evidence-differs` is required, and the
+     resolution records that.
+   - It refuses:
+     - a non-final status;
+     - more shares than requested;
+     - "filled" with less than the full quantity;
+     - "rejected" with shares;
+     - a fill without a price;
+     - fewer shares than booked (it never un-books);
+     - a sell beyond the ledger;
+     - a buy correction larger than the cost still held.
+   - In one transaction it updates the order (a compare-and-set on the
+     disputed row, so a concurrent automatic resolution wins) and the
+     position. It moves cash by the exact dollar difference and writes a
+     `DISPUTE_RESOLUTION` ledger event with the before and after figures.
+     It adds an `operator` evidence row and closes the dispute with who,
+     why and the adjustments.
+   - The original evidence row is never changed.
+   - For a buy, a cost correction goes into the cost basis of the shares
+     still held, or is realized if they have been sold. For a sell, the
+     proceeds correction is realized.
+5. **Protective exits are kept, without duplicates.** A sell may proceed
+   while the strategy has a disputed buy of that symbol only when the broker
+   has reported that buy final or has no record of it. Such a buy can no
+   longer fill, and the dispute concerns cost or unbooked shares, never the
+   booked ones. A disputed buy that may still fill, or a disputed sell,
+   still blocks sells of the symbol. The sell itself goes through the
+   existing reservation and booking checks, so it cannot exceed the ledger
+   or be booked twice.
+
+**Schema change.** `SCHEMA_VERSION` goes from 1 to 2. It is additive: two
+new tables and two indexes, created by the existing migrate step in one
+transaction. No existing column or row is changed. A row already marked
+`inconsistent_fill` under version 1 gets its dispute record on the next
+observation, or at manual resolution. Its reason says that the record was
+created late.
+
+**Migration risks.**
+- *Rollback.* Code from before this commit raises `SchemaTooNew` on a
+  version-2 database and refuses to run. Rolling back means restoring the
+  pre-migration backup and losing any trading after it, or running the new
+  code. There is no down-migration.
+- *Order of start.* The read-only dashboard raises `SchemaNotReady` until
+  the migrate service has run, as for version 1.
+- *One writer.* The migration takes the database's write lock. The
+  existing rule stands: never two writers on one database.
+
+**Tests.**
+- `tests/test_p8_fill_disputes.py`: 31 tests. They cover persistence of the
+  evidence through not-found, lookup failures and status transitions;
+  restarts in four separate interpreters during a dispute; automatic
+  recovery; manual price and unbooked-fill corrections for buys and sells;
+  every refusal (each leaves every row unchanged); a crash in the middle of a
+  resolution (all rolled back); a race with an automatic resolution;
+  protective exits; the alert for a long-running dispute; and the version-1
+  to version-2 migration.
+- Negative checks:
+  - With the P-8 code of `6792f07` removed, 25 of the first 28 tests fail,
+    and the 3 controls pass.
+  - With only the exit exemption disabled, the protective-exit test fails.
+  - The 3 alert cases all fail without the alert change, and the same-pass
+    case also fails without the status hand-over.
+- Two existing tests changed, both from deliberate changes:
+  - `tests/test_infra_storage.py` compared the schema version with the
+    literal 1; it now uses `SCHEMA_VERSION`.
+  - The earlier review test that allowed a release matching the booked
+    quantity now asserts that every release of a disputed order is refused.
+    That is the P-8 decision.
+
+#### P-9: dashboard binding (`ce1f8db`)
+
+- `docker-compose.yml` publishes the dashboard as `127.0.0.1:8501:8501`.
+  Docker's own port publishing bypasses ufw, so loopback is the only safe
+  binding for a dashboard without authentication.
+- Streamlit still listens on `0.0.0.0:8501` inside the container, which
+  Docker's port forwarding needs. The container health check uses
+  `127.0.0.1` inside the container.
+- `docs/REMOTE_ACCESS.md` documents:
+  - binding checks;
+  - SSH tunnels, including Windows;
+  - Tailscale (SSH over the tailnet, or `tailscale serve`, never `funnel`);
+  - notes for the Acer V7, Azure (Bastion tunnel, no NSG rule for 8501)
+    and a future Oracle host;
+  - troubleshooting.
+- `FOURTH_PASS_VALIDATION.md` §10 step 6 runs only when the owner has
+  approved it **and** steps 1–5 have passed on the physical host.
+- Two new tests in `tests/test_infra_compose.py` check that no service
+  publishes beyond loopback and that the dashboard still listens and is
+  health-checked inside the container.
+
+**Not validated:** no image was built and no container started.
+`docker compose config` was checked on a scratch copy. Nothing ran on the
+Acer V7, Azure, Oracle, ARM64 or against a real broker. The dispute
+procedures were exercised only against FakeAlpaca and temporary databases.
 
 ---
 

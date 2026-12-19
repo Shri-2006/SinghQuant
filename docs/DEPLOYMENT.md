@@ -99,7 +99,16 @@ docker compose run --rm --no-deps migrate python -m tools.db_maintenance check
 
 `cutover-import` prints the row count of every table and refuses to overwrite
 an existing destination. `check` must report `quick_check ok` and
-`schema 1 (code expects 1)`.
+`schema 2 (code expects 2)`.
+
+Schema version 2 (owner policy P-8) adds two tables, `fill_disputes` and
+`fill_dispute_evidence`, and their indexes. It changes no existing column or
+row, and the migration runs in one transaction. Code older than version 2 (the
+fourth-pass branch, `acer-integration-fixes`) refuses a version-2 database
+with `SchemaTooNew`. See "Rollback". Importing `core.logger` from this code
+without `SINGHQUANT_NO_AUTO_MIGRATE=1` (for example
+`python -m tools.reconcile_order` or `tools.reconcile_position`) also
+migrates the database it opens, so take the backup first.
 
 ## 6. Register the models
 
@@ -166,7 +175,11 @@ remove the flag from `.env` and run `docker compose up -d trading_bots`.
 3. Choose the database to return to:
    * **Keep post-cutover history:**
      `docker compose run --rm --no-deps -v "$PWD:/host" migrate python -m tools.db_maintenance backup /host/trades.db.rollback`.
-     The schema changes are additive, so `main` reads this file.
+     The schema changes are additive. `main` does not check the schema version and reads this file.
+     A commit with schema version 1 (the fourth-pass branch, `acer-integration-fixes`) refuses it with
+     `SchemaTooNew`: to return to one of those, use the pre-cutover option below or the backup taken before
+     the version-2 migration. There is no down-migration: dropping the dispute tables would destroy the
+     audit record of every fill dispute.
    * **Exactly the pre-cutover state:** rebuild a single self-contained file from the saved pair
      (the old single-file mount cannot see a separate host-side `-wal` file):
      `docker compose run --rm --no-deps -v "$PWD/cutover:/cutover:ro" -v "$PWD:/host" migrate python -m tools.db_maintenance cutover-import --db /cutover/trades.db.orig --wal /cutover/bots.trades.db-wal --dest /host/trades.db.rollback`
@@ -190,9 +203,124 @@ flag, cross-strategy liquidation, unenforced budgets, ...).
 | Order outcome unknown | `ORDER OUTCOME UNKNOWN` alert after 1 h, then every 6 h; that strategy opens no new entries and the order keeps its budget reservation (never released by age) | check the order in the Alpaca dashboard by client order id, then `python -m tools.reconcile_order` (dry run) and `... release ORDER_ID --broker-filled-qty QTY --note ... --confirm` |
 | HTTP 429 (rate limited) | "rate_limited" in the reason; every thread using that key pauses (Retry-After, at most 5 min) | if frequent, set `SINGHQUANT_POLYGON_REQUESTS_PER_MINUTE` / `SINGHQUANT_ALPACA_REQUESTS_PER_MINUTE` to the subscription's real limit |
 | Ledger discrepancy | `LEDGER DISCREPANCY` alert | `python -m tools.reconcile_position` |
+| Disputed fill (`inconsistent_fill`, policy P-8) | `[execution] ... kept open as inconsistent_fill (fill dispute #N)`; `FILL DISPUTE UNRESOLVED` alert after 1 h, then every 6 h; that strategy opens no new entries; `tools.reconcile_order` shows `FILL DISPUTE #N` | usually nothing: the engine ends the dispute by itself when the broker reports figures that agree with the ledger. If it persists, follow "Resolving a disputed fill" below. A release is always refused |
 | Crash loop (3 unclean exits that ended within 6 h) | `CRASH LOOP: SAFE MODE` alert; no new entries | find the cause, then `python -m tools.safe_mode clear --note ... --confirm` |
 | Thread died, restart budget spent | `STRATEGY THREAD FAILED - NOT RESTARTING` | that strategy's positions are unmanaged: intervene now |
 | Storage/schema error at start | `STARTUP FAILED` alert, exit 2 after 5 min | fix `./database` (see the message), `docker compose up -d` |
+
+### Resolving a disputed fill
+
+A fill is **disputed** when the broker's report contradicts what is booked:
+- a filled quantity that cannot be booked: missing, larger than requested, or
+  smaller than already booked;
+- a final report that revises the average price of booked shares;
+- a quantity increase without a price.
+
+The order stays open as `inconsistent_fill` and books nothing that the
+report does not prove. The strategy opens no new entries until the dispute
+ends (owner policy P-8).
+
+What does not end a dispute:
+- a later "order not found" from the broker;
+- a report without a price;
+- a failed lookup or an outage;
+- a restart;
+- `tools.reconcile_order release`, which refuses a disputed order whatever
+  quantity is given.
+
+Each of these is added to the dispute's evidence, with the time and the
+number of times it was seen.
+
+**Protective exits still run.** A stop or kill-switch sell of the booked
+shares is allowed once the broker has reported the disputed buy final, or
+has no record of it. Such a buy cannot fill any more. While a disputed buy
+may still fill, and for a disputed sell, sells of that symbol stay blocked.
+
+**1. Wait for the automatic path.** The engine checks the order each cycle.
+If the broker's final figures agree with the ledger, or are a consistent fill
+it can book, the dispute is closed as `resolved_auto`. A RECONCILE row with
+status `dispute_resolved` is written. Do not touch the database while this can
+still happen.
+
+**2. Read the dispute.** This is read-only:
+
+```bash
+docker compose exec trading_bots python -m tools.reconcile_order                       # open orders, with FILL DISPUTE #N
+docker compose exec trading_bots python -m tools.reconcile_order disputes --order ORDER_ID
+```
+
+It prints the booked figures and the broker's figures when the dispute
+opened (the original evidence), then every later observation.
+
+**3. Establish the true final figures at the broker.** Take them from the
+broker's own records, not from the dashboard of this system:
+- Alpaca dashboard, Orders: search by the client order id shown in step 2.
+  Read the final status.
+- Account, Activities, fills: the quantity and price of every fill of that
+  order.
+
+Compute the total filled quantity and the quantity-weighted average price.
+If the order is still working at the broker, wait or cancel it there first:
+only a final status can be resolved.
+
+**4. Stop the writer, then dry-run.** Stop the trading container
+(`docker compose stop trading_bots`) so that the figures cannot change while
+you check them. The resolution is a compare-and-set: if the engine resolved
+the dispute first, it refuses instead of booking twice. Then:
+
+```bash
+docker compose run --rm --no-deps trading_bots python -m tools.reconcile_order resolve ORDER_ID \
+  --broker-status canceled --broker-filled-qty 2 --broker-avg-price 101 \
+  --operator "your name" --note "Alpaca order page and fills activity: 2 @ 101, canceled"
+```
+
+The dry run changes nothing and shows exactly what would change. Example
+from a test database, where 2 shares were booked at $100 and the broker's
+final report says $101:
+
+```
+Order #1 stable buy 5 SPY, dispute #1: final report revises the average of the 2.0 booked shares from 100.0 to 101.0
+  booked now      2 @ 100
+  broker (yours)  canceled 2 @ 101
+  last recorded   canceled 2 @ 101 (2026-12-19T17:39:30.728451)
+  ledger change   qty +0, cash -2.00, realized P&L +0.00
+  position        2 @ 100 -> 2 @ 101
+DRY RUN: nothing changed. Check every figure against the broker, then add --confirm.
+```
+
+**5. Confirm.** Repeat the same command with `--confirm`. In one
+transaction it:
+- updates the order to the broker's final figures;
+- books any unbooked shares;
+- corrects the cost (buy) or proceeds (sell) of booked shares;
+- moves cash by the exact dollar difference;
+- writes a `DISPUTE_RESOLUTION` ledger event and a RECONCILE row
+  (`dispute_resolved_manual`).
+
+The dispute is closed as `resolved_manual` with your name, the note, the
+time and the adjustments. Its original evidence is kept unchanged.
+`disputes --all` shows the whole history. Then start the container again
+(`docker compose start trading_bots`).
+
+**What it refuses, changing nothing:**
+- an order that is not disputed, or a dispute already resolved, including one
+  the engine resolved first;
+- a status that is not final;
+- more shares than requested;
+- "filled" with less than the full quantity;
+- "rejected" with shares;
+- shares without a price;
+- **fewer shares than are booked.** It never un-books. A real shortfall is a
+  position discrepancy for `tools.reconcile_position`;
+- a sell of more shares than the ledger holds;
+- a buy correction larger than the cost of the shares still held;
+- figures that differ from the broker's last recorded report. If the broker
+  has corrected its fills since, add `--evidence-differs` and say so in
+  `--note`. The resolution records that it overrode the evidence.
+
+Nothing is ever written off: the ledger ends equal to the broker's figures. If
+the procedure refuses and you believe the broker is right, stop and keep the
+strategy blocked until the owner has decided. Never edit the database by hand.
 
 Outage behaviour, the recommended restart policy and the physical outage drill
 are explained in `FOURTH_PASS_VALIDATION.md` sections 8 to 12. To rehearse

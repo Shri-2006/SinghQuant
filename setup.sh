@@ -16,7 +16,12 @@
 #   WITHOUT its declared dependencies and the packages it actually imports are
 #   installed loosely afterwards (same recipe as CI).
 # * torch is always taken from https://download.pytorch.org/whl/cpu so a Linux
-#   install never downloads the CUDA/NVIDIA wheels (several GB).
+#   install never downloads the CUDA/NVIDIA wheels (several GB). Without
+#   --with-rl, --pinned leaves out the RL-only pins (torch, stable-baselines3,
+#   gymnasium): nothing outside risky2 imports them.
+# * A virtual environment made by `uv venv` has no pip. setup.sh installs pip
+#   INTO that venv (ensurepip, or uv if ensurepip is unavailable). It never
+#   bootstraps pip into a system Python: create and activate a venv first.
 set -euo pipefail
 
 PINNED=0; RL=0; BT=0; DASH=0; OPT=0
@@ -32,6 +37,29 @@ for arg in "$@"; do
   esac
 done
 
+# --- pip bootstrap (fourth pass F-15) -----------------------------------------
+in_venv() {
+  python -c 'import sys; sys.exit(0 if sys.prefix != getattr(sys, "base_prefix", sys.prefix) else 1)'
+}
+if ! python -m pip --version >/dev/null 2>&1; then
+  if in_venv; then
+    echo "pip is not installed in this virtual environment (uv venv creates none); installing it into the venv"
+    if ! python -m ensurepip --upgrade; then
+      if command -v uv >/dev/null 2>&1; then
+        uv pip install --python "$(command -v python)" pip
+      else
+        echo "ERROR: cannot install pip into this venv (no ensurepip, no uv). Recreate it with 'uv venv --seed'." >&2
+        exit 1
+      fi
+    fi
+  else
+    echo "ERROR: 'python -m pip' is unavailable and this is not a virtual environment." >&2
+    echo "       Create and activate one first (python3 -m venv .venv, or uv venv --seed)." >&2
+    echo "       setup.sh does not modify the system Python." >&2
+    exit 1
+  fi
+fi
+
 python -m pip install --upgrade pip
 
 if [[ "$PINNED" == "1" ]]; then
@@ -39,8 +67,13 @@ if [[ "$PINNED" == "1" ]]; then
   # index so the pin resolves to the +cpu build instead of the CUDA one.
   if [[ "$RL" == "1" ]]; then
     python -m pip install "torch==2.11.0" --index-url https://download.pytorch.org/whl/cpu
+    python -m pip install -r requirements-py311-pinned.txt
+  else
+    pinned_no_rl="$(mktemp)"
+    grep -viE '^[[:space:]]*(torch|stable-baselines3|gymnasium)[[:space:]]*==' requirements-py311-pinned.txt > "$pinned_no_rl"
+    python -m pip install -r "$pinned_no_rl"
+    rm -f "$pinned_no_rl"
   fi
-  python -m pip install -r requirements-py311-pinned.txt
 else
   python -m pip install -r requirements-core.txt -r requirements-dev.txt
   [[ "$RL" == "1" ]]   && python -m pip install -r requirements-rl.txt

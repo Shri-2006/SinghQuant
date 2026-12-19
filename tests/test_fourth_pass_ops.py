@@ -352,3 +352,67 @@ def test_historical_fetch_skips_a_failing_ticker_and_stops_on_shutdown(monkeypat
         assert calls == ["A"]                              # the 60 s delay ended at once
     finally:
         ratelimit.set_shutdown_event(None)
+
+
+# --------------------------------------------------------------------------- P2: health, dashboard, deploy
+def _hb(db_path, strategy, status, age, ready=False, reason="x"):
+    log_heartbeat(strategy, status, db_path, ready=ready, degraded_reason=reason)
+    _age_heartbeat(db_path, strategy, age)
+
+
+def test_healthcheck_degraded_is_alive_and_fault_goes_unhealthy_when_stale(db_path):
+    from tools import healthcheck
+    _hb(db_path, "stable", "DEGRADED", 30, reason="broker outage (network) since ...")
+    _hb(db_path, "risky1", "RUNNING", 5, ready=True)
+    state = healthcheck.collect(db_path)
+    assert state["strategies"]["stable"]["alive"] is True and state["strategies"]["stable"]["degraded"] is True
+    assert healthcheck.main(["liveness"], db_path=db_path) == 0        # an outage is not a dead container
+    assert healthcheck.main(["readiness"], db_path=db_path) == 1
+    _hb(db_path, "stable", "RUNNING", 5)
+    log_fault_status("stable", "internal fault: TypeError", db_path)
+    _age_heartbeat(db_path, "stable", 1200)
+    state = healthcheck.collect(db_path)
+    assert state["strategies"]["stable"]["fault"] is True and state["strategies"]["stable"]["alive"] is False
+    assert healthcheck.main(["liveness"], db_path=db_path) == 1
+
+
+def test_dashboard_shows_degraded_and_fault_instead_of_disconnected(db_path):
+    # dashboard/status.py, not the Streamlit app: importing the app runs its page,
+    # broker calls included, which a test must never do.
+    from core.logger import get_heartbeat
+    from dashboard.status import status_from_heartbeat, heartbeat_indicator
+    _hb(db_path, "stable", "DEGRADED", 30)
+    assert status_from_heartbeat(get_heartbeat("stable", db_path)) == "DEGRADED"
+    assert "Degraded" in heartbeat_indicator("DEGRADED")
+    _hb(db_path, "stable", "RUNNING", 5)
+    log_fault_status("stable", "boom", db_path)
+    _age_heartbeat(db_path, "stable", 1200)
+    assert status_from_heartbeat(get_heartbeat("stable", db_path)) == "FAULT"
+    assert "Internal fault" in heartbeat_indicator("FAULT")
+    _hb(db_path, "risky1", "RUNNING", 1200)
+    assert status_from_heartbeat(get_heartbeat("risky1", db_path)) == "DISCONNECTED"
+    assert status_from_heartbeat(None) == "DISCONNECTED"
+
+
+def test_setup_script_bootstraps_pip_only_inside_a_venv():
+    import os
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    setup = open(os.path.join(root, "setup.sh")).read()
+    boot = setup.index("python -m ensurepip")
+    upgrade = setup.index("python -m pip install --upgrade pip")
+    assert boot < upgrade                                     # bootstrap happens before the first pip use
+    assert "does not modify the system Python" in setup
+    assert "uv pip install --python" in setup                 # fallback when ensurepip is unavailable
+    # --pinned without --with-rl leaves out the RL-only pins; with it, torch comes from the CPU index first
+    assert "grep -viE '^[[:space:]]*(torch|stable-baselines3|gymnasium)" in setup
+    assert 'pip install "torch==2.11.0" --index-url https://download.pytorch.org/whl/cpu' in setup
+
+
+def test_secret_env_files_never_reach_the_image_or_git():
+    import os
+    import fnmatch
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for name in (".dockerignore", ".gitignore"):
+        patterns = [l.strip() for l in open(os.path.join(root, name)) if l.strip() and not l.startswith("#")]
+        for f in (".env", ".env.local", ".env.production", "prod.env", ".env.backup"):
+            assert any(fnmatch.fnmatch(f, p) for p in patterns if not p.startswith("!")), (name, f)

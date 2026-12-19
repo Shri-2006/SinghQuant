@@ -7,8 +7,10 @@ Container health checks (Phase 2 I-4). Reads the database READ-ONLY.
     python -m tools.healthcheck dashboard    exit 0 if Streamlit answers /_stcore/health
 
 Liveness is what Docker's HEALTHCHECK uses: a DEGRADED strategy (model
-missing, suspect broker data, halted by the kill switch, safe mode) is still
-alive and still managing its positions, so it must not look dead. Readiness
+missing, suspect broker data, halted by the kill switch, safe mode, or a
+broker / market-data / storage outage it is retrying through) is still
+alive and still managing its positions, so it must not look dead. A FAULT
+(internal error every cycle) stops refreshing liveness and turns unhealthy. Readiness
 and the degraded reasons are reported separately for people and dashboards.
 """
 import json
@@ -53,8 +55,13 @@ def collect(db_path=None, now=None, stale_seconds=HEARTBEAT_STALE_SECONDS):
         seen = datetime.fromisoformat(hb["last_seen"]).replace(tzinfo=timezone.utc)
         age = (now - seen).total_seconds()
         alive = age <= stale_seconds and hb["status"] not in NOT_ALIVE_STATUSES
+        # Fourth pass: DEGRADED = an external dependency (broker, market data,
+        # storage) is unavailable and the strategy is retrying; still alive.
+        # FAULT = cycles are failing on an internal error; liveness is no longer
+        # refreshed, so it turns not-alive once the heartbeat goes stale.
         out["strategies"][s] = {"alive": alive, "ready": bool(alive and hb["ready"]), "status": hb["status"],
-                                "age_seconds": round(age, 1), "degraded_reason": hb["degraded_reason"]}
+                                "age_seconds": round(age, 1), "degraded_reason": hb["degraded_reason"],
+                                "degraded": hb["status"] == "DEGRADED", "fault": hb["status"] == "FAULT"}
     out["alive"] = bool(out["strategies"]) and all(v["alive"] for v in out["strategies"].values())
     out["ready"] = out["alive"] and all(v["ready"] for v in out["strategies"].values()) and not out["safe_mode"]
     return out

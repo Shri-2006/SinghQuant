@@ -22,6 +22,41 @@ os.makedirs(os.environ["SINGHQUANT_MODEL_DIR"], exist_ok=True)
 os.environ.pop("SINGHQUANT_DB_READONLY", None)
 os.environ.pop("SINGHQUANT_NO_AUTO_MIGRATE", None)
 
+# Fourth pass: the test-suite must never reach a real broker or data provider,
+# not even with the dummy keys above. Every outbound connection to a
+# non-loopback address is refused (local test servers on 127.0.0.1 still
+# work), and proxy variables are dropped so a request cannot leave through a
+# local proxy either. Code under test then sees an ordinary network error.
+import socket  # noqa: E402
+
+for _var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+    os.environ.pop(_var, None)
+_real_connect = socket.socket.connect
+_real_connect_ex = socket.socket.connect_ex
+
+
+def _loopback(sock, address):
+    if sock.family == getattr(socket, "AF_UNIX", None):
+        return True
+    host = address[0] if isinstance(address, tuple) else address
+    return isinstance(host, str) and (host == "localhost" or host.startswith("127.") or host == "::1")
+
+
+def _guarded_connect(self, address):
+    if not _loopback(self, address):
+        raise ConnectionRefusedError(f"external network is disabled in tests (attempted {address!r})")
+    return _real_connect(self, address)
+
+
+def _guarded_connect_ex(self, address):
+    if not _loopback(self, address):
+        raise ConnectionRefusedError(f"external network is disabled in tests (attempted {address!r})")
+    return _real_connect_ex(self, address)
+
+
+socket.socket.connect = _guarded_connect
+socket.socket.connect_ex = _guarded_connect_ex
+
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 import pytest  # noqa: E402

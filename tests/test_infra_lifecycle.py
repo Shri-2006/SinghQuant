@@ -355,7 +355,8 @@ def test_liveness_and_readiness_are_reported_separately(db_path):
     assert healthcheck.main(["readiness"], db_path=db_path) == 1   # but not ready for new entries
     state = healthcheck.collect(db_path)
     assert state["strategies"]["risky1"] == {"alive": True, "ready": False, "status": "RUNNING",
-                                            "age_seconds": pytest.approx(5, abs=3), "degraded_reason": "degraded"}
+                                            "age_seconds": pytest.approx(5, abs=3), "degraded_reason": "degraded",
+                                            "degraded": False, "fault": False}   # flags added in the fourth pass
 
 
 @pytest.mark.parametrize("age, status, alive", [(5, "PAUSED", True), (5, "HALTED", True), (5, "SUSPECT", True),

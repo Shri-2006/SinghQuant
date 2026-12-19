@@ -7,6 +7,7 @@ from core.config import (CAPITAL, STRATEGY_COLORS, HEARTBEAT_STALE_SECONDS,MAX_D
 from core.logger import get_trades, get_heartbeat, get_heartbeat_full, schema_ready
 from metrics.risk import compute_all_metrics
 from paper_trading.alpaca_paper import get_api
+from dashboard.status import status_from_heartbeat, heartbeat_indicator
 #https://emojidb.org/dashboard-emojis
 
 st.set_page_config(page_title="TradingSystem Control Panel", page_icon= "🌐", layout="wide",initial_sidebar_state="collapsed")
@@ -40,32 +41,9 @@ def get_heartbeat_status(strategy):
     """
     This will return the running, paused or disconnected status of the bots based on most recent 'heartbeat'
     """
-    row=get_heartbeat(strategy)
-    if row is None:
-        return "DISCONNECTED"
-    last_seen_str, status=row
-    last_seen=datetime.fromisoformat(last_seen_str).replace(tzinfo=timezone.utc)
-    now=datetime.now(timezone.utc)
-    seconds_ago=(now-last_seen).total_seconds()
-    if seconds_ago>HEARTBEAT_STALE_SECONDS:
-        return "DISCONNECTED"
-    return status
+    return status_from_heartbeat(get_heartbeat(strategy))
 
-def heartbeat_indicator (status):
-    """This will return a colored image for heartbeat status"""
-    if status=="RUNNING":
-        return "🟢 Running Good"
-    elif status == "PAUSED":
-        return "🟡 Bot Paused"
-    elif status == "HALTED":
-        return "⛔ Halted (kill switch)"
-    elif status == "SUSPECT":
-        return "🟠 Suspect data (entries blocked)"
-    elif status == "STOPPED":
-        return "⚪ Stopped"
-    else:
-        return "🔴 Bot Disconnected"
-    
+
 def get_all_trades():
     """Returns all trades through df (dataframe)"""
     all_trades=[]

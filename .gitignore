@@ -1,5 +1,8 @@
 # Environment variables (THIS WILL NEVER BE COMMITED TO GITHUB)
 .env
+.env.*
+*.env
+!.env.example
 
 # Python
 __pycache__/

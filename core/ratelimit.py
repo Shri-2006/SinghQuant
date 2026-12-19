@@ -46,6 +46,17 @@ class ShutdownRequested(Exception):
     """Raised by callers when a rate-limit wait was abandoned because the process is stopping."""
 
 
+# The process-wide shutdown event (run.py registers its stop event here), used
+# by acquire() when the caller passes none: a data fetch deep inside a strategy
+# cycle still stops waiting the moment SIGTERM arrives.
+_SHUTDOWN = None
+
+
+def set_shutdown_event(event):
+    global _SHUTDOWN
+    _SHUTDOWN = event
+
+
 def credential_id(credential):
     """Short, non-reversible identifier of a credential (never the credential itself)."""
     if not credential:
@@ -120,6 +131,7 @@ class RateLimiter:
         is taken; False if a shutdown was requested (or max_wait would be
         exceeded) first. Never holds the lock while waiting.
         """
+        stop_event = stop_event if stop_event is not None else _SHUTDOWN
         waited = 0.0
         while True:
             if stop_event is not None and stop_event.is_set():

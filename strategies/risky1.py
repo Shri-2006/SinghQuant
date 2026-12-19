@@ -9,7 +9,7 @@ condition is already true (this was the 2026-08-27 TSLA oscillation).
 from core.config import RISKY1_ASSETS, POLYGON_API_KEY_RISKY1
 from models.train import ModelHandle
 from models.regime_detector import get_regime_for_strategy
-from data.discord_notifier import send_heartbeat, send_alert
+from data.discord_notifier import send_heartbeat, send_alert, is_configured as discord_configured
 from strategies.common import (StrategyContext, xgb_decider, make_frame_fetcher, effective_vix, run_forever,
                                artifact_status)
 
@@ -30,6 +30,7 @@ def build_context(**overrides):
         macro_context=effective_vix,
         regime_ok=get_regime_for_strategy,
         notify=send_heartbeat,
+        notify_enabled=discord_configured,
         alert=send_alert,
         model_status=artifact_status(model_handle),
     )

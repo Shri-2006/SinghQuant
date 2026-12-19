@@ -3,7 +3,7 @@ import requests
 import feedparser
 from datetime import date
 from textblob import TextBlob
-from core.config import POLYGON_API_KEY
+from core.config import POLYGON_API_KEY, AUX_HTTP_TIMEOUT_SECONDS
 
 USE_POLYGON_FALLBACK = False  # disabled — too many 429s
 
@@ -11,15 +11,33 @@ _polygon_client = None  # created lazily; importing this module must not need a 
 
 
 def _get_polygon_client():
-    global _polygon_client
-    if _polygon_client is None:
-        from polygon import RESTClient
-        _polygon_client = RESTClient(api_key=POLYGON_API_KEY)
-    return _polygon_client
+    # The shared, rate-limited client with timeouts (fourth pass F-05): news
+    # requests count against the same per-key budget as the price bars.
+    from data.polygon_fetcher import get_client
+    return get_client(POLYGON_API_KEY)
 
 # Daily cache per ticker
 _sentiment_cache = {}
 _cache_date = {}
+# Fourth pass F-12: a FAILED lookup is remembered only briefly. It used to be
+# cached as neutral 0.0 for the rest of the day, so a network blip at the first
+# cycle pinned sentiment to neutral until midnight. The score itself (daily RSS
+# headline polarity, 0.0 when unavailable) is unchanged.
+FAILURE_RETRY_SECONDS = 15 * 60
+_failed_at = {}
+_clock = time.monotonic
+
+
+def _parse_feed(url):
+    """
+    RSS with a timeout. feedparser.parse(url) does its own HTTP request with NO
+    timeout, which could block a strategy thread indefinitely on a stalled
+    server (F-04). The same User-Agent feedparser would send is kept.
+    Raises on network errors; the caller decides what a failure means.
+    """
+    resp = requests.get(url, timeout=AUX_HTTP_TIMEOUT_SECONDS, headers={"User-Agent": feedparser.USER_AGENT})
+    resp.raise_for_status()
+    return feedparser.parse(resp.content)
 
 
 def _get_sentiment_from_rss(ticker):
@@ -37,16 +55,22 @@ def _get_sentiment_from_rss(ticker):
 
         # Yahoo Finance ticker-specific RSS
         yahoo_url = f"https://finance.yahoo.com/rss/headline?s={clean_ticker}"
-        yahoo_feed = feedparser.parse(yahoo_url)
-        for entry in yahoo_feed.entries[:10]:
-            texts.append(entry.get("title", ""))
-            texts.append(entry.get("summary", ""))
+        try:
+            yahoo_feed = _parse_feed(yahoo_url)
+            for entry in yahoo_feed.entries[:10]:
+                texts.append(entry.get("title", ""))
+                texts.append(entry.get("summary", ""))
+        except Exception:
+            pass
 
         # Reuters general market news
         reuters_url = "https://feeds.reuters.com/reuters/businessNews"
-        reuters_feed = feedparser.parse(reuters_url)
-        for entry in reuters_feed.entries[:5]:
-            texts.append(entry.get("title", ""))
+        try:
+            reuters_feed = _parse_feed(reuters_url)
+            for entry in reuters_feed.entries[:5]:
+                texts.append(entry.get("title", ""))
+        except Exception:
+            pass
 
         if not texts:
             return None
@@ -87,6 +111,9 @@ def get_sentiment(ticker):
     # Return cached result if from today
     if _cache_date.get(ticker) == today and ticker in _sentiment_cache:
         return _sentiment_cache[ticker]
+    failed = _failed_at.get(ticker)
+    if failed is not None and _clock() - failed < FAILURE_RETRY_SECONDS:
+        return 0.0                                   # recent failure: neutral, retried later
 
     # Try RSS first
     score = _get_sentiment_from_rss(ticker)
@@ -95,11 +122,13 @@ def get_sentiment(ticker):
     if score is None:
         score = _get_sentiment_from_polygon(ticker)
 
-    # Default to neutral if both failed
+    # Default to neutral if both failed; retried after FAILURE_RETRY_SECONDS
     if score is None:
-        score = 0.0
+        _failed_at[ticker] = _clock()
+        return 0.0
 
-    # Cache result
+    # Cache a real result for the day
+    _failed_at.pop(ticker, None)
     _sentiment_cache[ticker] = score
     _cache_date[ticker] = today
     return score

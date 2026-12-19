@@ -648,6 +648,45 @@ def update_order(order_row_id, status, filled_qty=None, filled_avg_price=None, b
                      (status, filled_qty, filled_avg_price, broker_order_id, utc_now_iso(), order_row_id))
 
 
+def release_order_manually(order_row_id, broker_filled_qty, db_path=None):
+    """
+    HUMAN-INITIATED release of an open order (tools/reconcile_order.py, fourth
+    pass F-07). Marks it "released_manual" (terminal): it stops blocking its
+    symbol and new entries, and its budget reservation ends.
+
+    `broker_filled_qty` is what the operator saw filled AT THE BROKER. The
+    release is refused unless it equals the quantity already booked locally:
+    releasing an order whose fill was never booked would silently lose that
+    fill (shares at the broker the ledger does not know, cash spent twice).
+    Returns the released order row as a dict. Raises ValueError otherwise.
+    """
+    try:
+        seen = float(broker_filled_qty)
+    except (TypeError, ValueError):
+        raise ValueError("broker filled quantity must be a number")
+    if not math.isfinite(seen) or seen < 0:
+        raise ValueError("broker filled quantity must be a finite number >= 0")
+    with db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute('SELECT id, strategy, symbol, side, requested_qty, status, filled_qty, broker_order_id, '
+                           'client_order_id, submitted_at FROM orders WHERE id = ?', (order_row_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"no order with id {order_row_id}")
+        keys = ("id", "strategy", "symbol", "side", "requested_qty", "status", "filled_qty", "broker_order_id",
+                "client_order_id", "submitted_at")
+        order = dict(zip(keys, row))
+        if not is_open_status(order["status"]):
+            raise ValueError(f"order {order_row_id} is already terminal ({order['status']}); nothing to release")
+        booked = float(order["filled_qty"] or 0.0)
+        if abs(booked - seen) > 1e-9 * max(1.0, booked):
+            raise ValueError(f"order {order_row_id}: broker shows {seen} filled but {booked} is booked locally; "
+                             "releasing would lose the difference. Let the engine reconcile it once the broker "
+                             "answers, or resolve the position with tools/reconcile_position.py afterwards.")
+        conn.execute("UPDATE orders SET status = 'released_manual', updated_at = ? WHERE id = ?",
+                     (utc_now_iso(), order_row_id))
+    return order
+
+
 def open_orders(strategy, symbol=None, db_path=None):
     """Orders this strategy submitted that are not yet in a terminal state."""
     placeholders = ",".join("?" for _ in TERMINAL_ORDER_STATUSES)

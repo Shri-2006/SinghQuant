@@ -1,14 +1,72 @@
 import os
+import threading
 import time
 import pandas as pd
 from datetime import datetime, timedelta
-from core.config import POLYGON_API_KEY, POLYGON_API_KEY_RISKY1, POLYGON_API_KEY_RISKY2
+from core.config import (POLYGON_API_KEY, POLYGON_API_KEY_RISKY1, POLYGON_API_KEY_RISKY2,
+                         MARKET_DATA_CONNECT_TIMEOUT_SECONDS, MARKET_DATA_READ_TIMEOUT_SECONDS,
+                         POLYGON_REQUESTS_PER_MINUTE)
+from core.ratelimit import shared_limiter, parse_retry_after, ShutdownRequested
+
+_CLIENTS = {}
+_CLIENTS_LOCK = threading.Lock()
+
+
+def _limited_pool(limiter, headers):
+    """
+    urllib3 PoolManager for the Polygon client (fourth pass F-04, F-05).
+
+    polygon-api-client 1.16.3 builds urllib3.Timeout(connect, read) but never
+    passes it to a request (verified in polygon/rest/base.py), so a stalled
+    read blocked the strategy thread with no timeout at all. It also retried
+    413/429/5xx immediately (backoff 0.1 s), turning one 429 into four.
+
+    This pool applies real timeouts, retries only connection-level failures
+    once (a GET is idempotent), never retries an HTTP status, and passes every
+    request through the limiter shared by all callers of the same key; a 429
+    pauses them all (Retry-After honoured).
+    """
+    import certifi
+    import urllib3
+    from urllib3.util.retry import Retry
+
+    class LimitedPoolManager(urllib3.PoolManager):
+        def urlopen(self, method, url, redirect=True, **kw):
+            if not limiter.acquire():
+                raise ShutdownRequested(f"{method} market data request not sent: shutdown requested")
+            resp = super().urlopen(method, url, redirect=redirect, **kw)
+            if resp.status == 429:
+                limiter.penalize(parse_retry_after(resp.headers.get("Retry-After")))
+            elif resp.status < 400:
+                limiter.success()
+            return resp
+
+    return LimitedPoolManager(
+        num_pools=10, headers=headers, ca_certs=certifi.where(), cert_reqs="CERT_REQUIRED",
+        timeout=urllib3.Timeout(connect=MARKET_DATA_CONNECT_TIMEOUT_SECONDS, read=MARKET_DATA_READ_TIMEOUT_SECONDS),
+        retries=Retry(total=1, connect=1, read=1, status=0, other=0, status_forcelist=(),
+                      backoff_factor=0.5, raise_on_status=False, respect_retry_after_header=False))
 
 
 def get_client(api_key=None):
-    """Returns a Polygon client with the specified or default API key"""
+    """
+    Returns the Polygon client for an API key: ONE per key per process (it was
+    rebuilt on every call), with request timeouts and the shared rate limiter.
+    """
     from polygon import RESTClient  # lazy: importing this module must not need a key
-    return RESTClient(api_key=api_key or POLYGON_API_KEY)
+    key = api_key or POLYGON_API_KEY
+    with _CLIENTS_LOCK:
+        client = _CLIENTS.get(key)
+        if client is None:
+            client = RESTClient(api_key=key, connect_timeout=MARKET_DATA_CONNECT_TIMEOUT_SECONDS,
+                                read_timeout=MARKET_DATA_READ_TIMEOUT_SECONDS, retries=0)
+            if not hasattr(client, "client") or not hasattr(client, "headers"):
+                raise RuntimeError("polygon-api-client internals changed (client/headers missing): refusing to "
+                                   "run without request timeouts; re-check data/polygon_fetcher.py")
+            limiter = shared_limiter("polygon", key, POLYGON_REQUESTS_PER_MINUTE)
+            client.client = _limited_pool(limiter, client.headers)
+            _CLIENTS[key] = client
+        return client
 
 
 def bars_to_dataframe(bars):

@@ -150,12 +150,33 @@ class Supervisor:
                 hung.append(n)
         return dead, hung
 
+    def describe_failure(self, name, dead):
+        """
+        Why a strategy failed, from its last heartbeat (fourth pass F-02): a
+        dead thread, a persistent INTERNAL FAULT (status FAULT, with the error),
+        or a thread that stopped writing heartbeats at all (genuinely hung,
+        e.g. blocked in I/O). An external outage never reaches here: it keeps
+        writing DEGRADED heartbeats.
+        """
+        if name in dead:
+            return f"{name} (thread died)"
+        from core.logger import get_heartbeat_full
+        try:
+            hb = get_heartbeat_full(name, self.db_path) or {}
+        except Exception as e:
+            return f"{name} (hung; heartbeat unreadable: {type(e).__name__})"
+        age = self._heartbeat_age(name)
+        since = f"no heartbeat for {age / 60:.0f} min" if age is not None else "no heartbeat recorded"
+        if hb.get("status") == "FAULT":
+            return f"{name} (INTERNAL FAULT, {since}: {hb.get('degraded_reason')})"
+        return f"{name} (hung, {since}; last status {hb.get('status') or 'none'})"
+
     def handle_failure(self, dead, hung):
         """Exit for a restart while the restart budget lasts; afterwards stay up and keep alerting once."""
         from core import lifecycle
         failed = sorted(set(dead) | set(hung))
         unclean = lifecycle.unclean_exits(self.db_path)
-        what = ", ".join(f"{n} ({'died' if n in dead else 'hung'})" for n in failed)
+        what = ", ".join(self.describe_failure(n, dead) for n in failed)
         if unclean < self.max_restarts:
             self.alert(bot_name="system", alert_type="STRATEGY THREAD FAILED",
                        message=f"{what}. Its positions are NOT being managed. Restarting the process "
@@ -201,6 +222,8 @@ class Supervisor:
 
 
 def install_signal_handlers(stop_event):
+    from core.ratelimit import set_shutdown_event
+    set_shutdown_event(stop_event)          # rate-limit waits anywhere end at once on SIGTERM
     def handler(signum, frame):
         print(f"[run] received signal {signum}; stopping gracefully")
         stop_event.set()
@@ -246,7 +269,18 @@ def main():
                for name, build in contexts.items()}
     scheduler = start_scheduler()
     sup = Supervisor(targets, stop_event=stop_event, on_stop=lambda: scheduler.shutdown(wait=False))
-    sup.begin()
+    try:
+        sup.begin()
+    except Exception as e:
+        # e.g. the database locked past its busy timeout by a backup while recording
+        # the run: a delayed fatal exit, not an immediate crash a restart would repeat.
+        try:
+            scheduler.shutdown(wait=False)
+        except Exception:
+            pass
+        if sup.threads:
+            stop_event.set()
+        return _fatal([f"supervisor startup failed: {type(e).__name__}: {e}"], stop_event)
     sup.watch()
     if sup.exit_code == EXIT_WATCHDOG:
         sup.shutdown("watchdog_exit")

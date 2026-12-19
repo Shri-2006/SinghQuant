@@ -208,17 +208,27 @@ def _classify_with_ai(content):
 import time
 _macro_cache = {"signal": None, "timestamp": 0}
 CACHE_TTL = 3600  # 1 hour
+# Fourth pass F-09: SearXNG is optional. A failed search still yields "CLEAR"
+# and is not cached as a result, but it is not retried for FAILURE_RETRY_SECONDS:
+# an unconfigured or down SearXNG used to cost one request (up to a 10 s
+# timeout) per strategy cycle.
+FAILURE_RETRY_SECONDS = 300
+_search_failed_at = None
 
 
 def get_macro_signal():
-    global _macro_cache
+    global _macro_cache, _search_failed_at
     if _macro_cache["signal"] and (time.time() - _macro_cache["timestamp"]) < CACHE_TTL:
         return _macro_cache["signal"]
-    
+    if _search_failed_at is not None and time.time() - _search_failed_at < FAILURE_RETRY_SECONDS:
+        return "CLEAR"
+
     try:
         results_text = _search(MACRO_QUERY)
         if not results_text:
+            _search_failed_at = time.time()
             return "CLEAR"  # don't cache failures
+        _search_failed_at = None
 
         score, hits = _score_keywords(results_text)
         print(f"[macro_fetcher] keyword score={score}, hits={hits}")

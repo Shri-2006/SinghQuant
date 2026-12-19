@@ -4,10 +4,24 @@ https://support.discord.com/hc/en-us/articles/228383668-Intro-to-Webhooks
 """
 import requests
 import logging
+import threading
 from datetime import datetime, timezone
-from core.config import DISCORD_WEBHOOK_URL
+from core.config import DISCORD_WEBHOOK_URL, AUX_HTTP_TIMEOUT_SECONDS
+from core.resilience import LogThrottle
 
 logger=logging.getLogger(__name__)
+
+# Fourth pass F-09: Discord is optional. Unconfigured -> one notice, then silence
+# (it used to log a warning on every heartbeat). Failing -> the first failure is
+# logged, then at most one summary per 10 minutes, never one line per message.
+_notice_lock = threading.Lock()
+_unconfigured_noticed = False
+_failure_log = LogThrottle(every=600.0, log=logger.warning)
+
+
+def is_configured():
+    """True when a webhook URL is set. Callers skip building a message (and its broker lookups) otherwise."""
+    return bool(DISCORD_WEBHOOK_URL)
 
 
 def _utc_stamp():
@@ -17,21 +31,26 @@ def _post_to_discord(payload:dict):
     """
     This will post a json payload to discord webhook and if it wokrs it returns true else fail, never an exception that will crash bot
     """
+    global _unconfigured_noticed
     if not DISCORD_WEBHOOK_URL:
-        logger.warning("DISCORD WEBHOOK URL IS INVALID or NOT SET YET, SKIPPING NOTI")
+        with _notice_lock:
+            first = not _unconfigured_noticed
+            _unconfigured_noticed = True
+        if first:
+            logger.info("Discord webhook not configured; notifications are disabled (optional)")
         return False
     try:
-        response=requests.post(DISCORD_WEBHOOK_URL,json=payload,timeout=10)
+        response=requests.post(DISCORD_WEBHOOK_URL,json=payload,timeout=AUX_HTTP_TIMEOUT_SECONDS)
         response.raise_for_status()
         return True
     except requests.exceptions.Timeout:
-        logger.warning("Discord webhook has timed out, skipping right now")
+        _failure_log("discord", "Discord webhook timed out; notification skipped")
         return False
     except requests.exceptions.RequestException as e:
-        logger.warning(f"Discord webhook has failed to work: {e}")
+        _failure_log("discord", f"Discord webhook failed; notification skipped: {type(e).__name__}")
         return False
     except Exception as e:
-        logger.warning(f"Unexpeted Discord Error that was not accounted for: {e}")
+        _failure_log("discord", f"Unexpected Discord error; notification skipped: {type(e).__name__}: {e}")
         return False
     
 def send_heartbeat(bot_name: str,is_alive: bool,portfolio_value: float, last_trade_time: str, last_sync_time: str, extra_info: str = ""  ):

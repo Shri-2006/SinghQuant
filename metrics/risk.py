@@ -22,9 +22,9 @@ def get_risk_free_rate():
         return _rf_cache["rate"]
     rate = DEFAULT_RISK_FREE_RATE
     try:
-        from polygon import RESTClient
         from core.config import POLYGON_API_KEY
-        client=RESTClient(api_key=POLYGON_API_KEY)
+        from data.polygon_fetcher import get_client   # timeouts + rate limiter (F-04/F-05)
+        client=get_client(POLYGON_API_KEY)
         #The ticker is I:TNX for polygon 10 year treasury yield
         data=client.get_last_trade("I:TNX")
         rate=data.price/100

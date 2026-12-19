@@ -10,7 +10,7 @@ Audit changes (ENGINEERING_AUDIT.md issue H-04):
   * orders go through the ledger-aware execution layer with GTC time in force.
 """
 from core.config import RISKY2_ASSETS, CAPITAL, POLYGON_API_KEY_RISKY2
-from data.discord_notifier import send_heartbeat, send_alert
+from data.discord_notifier import send_heartbeat, send_alert, is_configured as discord_configured
 from strategies.common import StrategyContext, Decision, make_frame_fetcher, run_forever, artifact_status
 
 strategy = "risky2"
@@ -59,6 +59,7 @@ def build_context(**overrides):
         time_in_force="gtc",          # Alpaca crypto orders must be GTC
         check_account_cash=True,      # crypto needs settled account cash (restored from main, R-3)
         notify=send_heartbeat,
+        notify_enabled=discord_configured,
         alert=send_alert,
         model_status=lambda: artifact_status(*(get_handle(t) for t in RISKY2_ASSETS))(),
     )

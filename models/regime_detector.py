@@ -1,3 +1,5 @@
+import time
+import math
 import pandas as pd
 import numpy as np
 from core.features import build_features
@@ -103,23 +105,54 @@ def regime_summary(df):
     }
 
 
+# Fourth pass F-12: VIXCLS is a DAILY series, but it was downloaded on every
+# strategy cycle (two strategies, every few minutes), each with a 10 s timeout.
+# A good value is reused for VIX_CACHE_SECONDS; a failure is remembered for
+# VIX_FAILURE_RETRY_SECONDS (returning None, as before) so an unreachable FRED
+# costs one timeout per few minutes, not one per cycle. A cached value is never
+# served beyond VIX_CACHE_SECONDS: after that a failure returns None (unknown),
+# not an old number presented as current.
+VIX_CACHE_SECONDS = 30 * 60
+VIX_FAILURE_RETRY_SECONDS = 5 * 60
+_vix_cache = {"value": None, "at": None, "failed_at": None}
+_vix_clock = time.monotonic
+
+
+def _fetch_vix():
+    from core.config import AUX_HTTP_TIMEOUT_SECONDS
+    url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=VIXCLS"
+    response = requests.get(url, timeout=AUX_HTTP_TIMEOUT_SECONDS)
+    response.raise_for_status()
+    lines = response.text.strip().split("\n")
+    for line in reversed(lines[1:]):
+        date, value = line.split(",")
+        if value.strip() != ".":
+            v = float(value.strip())
+            return v if math.isfinite(v) and v > 0 else None
+    return None
+
+
 def get_vix():
     """
     Returns the latest VIX value from FRED API.
     VIX measures market fear — higher is worse.
     Returns None on failure so it never crashes the system.
     """
+    now = _vix_clock()
+    c = _vix_cache
+    if c["value"] is not None and c["at"] is not None and now - c["at"] < VIX_CACHE_SECONDS:
+        return c["value"]
+    if c["failed_at"] is not None and now - c["failed_at"] < VIX_FAILURE_RETRY_SECONDS:
+        return None
     try:
-        url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=VIXCLS"
-        response = requests.get(url, timeout=10)
-        lines = response.text.strip().split("\n")
-        for line in reversed(lines[1:]):
-            date, value = line.split(",")
-            if value.strip() != ".":
-                return float(value.strip())
-        return None
+        v = _fetch_vix()
     except Exception:
+        v = None
+    if v is None:
+        c.update(value=None, at=None, failed_at=now)
         return None
+    c.update(value=v, at=now, failed_at=None)
+    return v
 
 
 

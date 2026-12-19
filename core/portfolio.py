@@ -385,7 +385,8 @@ def adopt_position(strategy, symbol, qty, avg_entry_price, db_path=None):
     """
     qty = float(qty)
     avg_entry_price = float(avg_entry_price)
-    if qty <= 0 or avg_entry_price <= 0:
+    # NaN compares false with everything, so `NaN <= 0` let it through (review R2).
+    if not (math.isfinite(qty) and math.isfinite(avg_entry_price) and qty > 0 and avg_entry_price > 0):
         return
     ensure_strategy_state(strategy, db_path)
     now = utc_now_iso()

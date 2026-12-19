@@ -133,11 +133,18 @@ def test_s04_oversized_sell_fill_does_not_crash_reconciliation(db_path):
     api.orders[sres.order_id]["filled_qty"] = 5.0; api.orders[sres.order_id]["filled_avg_price"] = 500.0
     api.orders[sres.order_id]["status"] = "filled"
     still = reconcile_open_orders(api, "stable", db_path)      # must not raise
-    assert still == []
-    assert get_trades_full("stable", db_path)[-1]["status"] == "reconcile_error"
-    # the strategy keeps running afterwards
+    # Independent review R2 reversed the outcome: the unbookable report used to
+    # close the order as terminal "reconcile_error" (shown as filled, never booked,
+    # reservation and gate released). It now stays open as inconsistent_fill,
+    # nothing is booked, and new entries stay blocked until a human resolves it.
+    assert [(o["id"], o["status"], o["filled_qty"]) for o in still] == [(2, "inconsistent_fill", 0.0)]
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == pytest.approx(0.4)
+    assert get_trades_full("stable", db_path)[-1]["status"] == "inconsistent_fill"
+    # the strategy keeps running afterwards (entries blocked, cycle completes)
     ctx = make_ctx("stable", api, {"SPY": make_featured_df(price=500.0)}, decide=always("HOLD"), db_path=db_path)
-    assert run_cycle(ctx, api, **FAST)["tickers"]["SPY"] in ("hold", "at-max")
+    result = run_cycle(ctx, api, **FAST)
+    assert result["tickers"]["SPY"] in ("hold", "at-max")
+    assert result["ready"] is False
 
 
 def test_s04_order_unknown_at_broker_stops_blocking_the_symbol(db_path):

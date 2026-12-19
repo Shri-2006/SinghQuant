@@ -128,3 +128,123 @@ def test_fill_without_price_in_the_immediate_path_blocks_the_next_ticker(db_path
     result = run_cycle(make_ctx("stable", api, frames, decide=always("BUY"), db_path=db_path), api, **FAST)
     assert _symbols(api) == ["SPY"] and result["ready"] is False
     assert [o["status"] for o in ex.unverified_orders("stable", db_path)] == ["awaiting_fill_price"]
+
+
+# ---------------------------------------------------------------------------
+# R2: fill reports and positions are validated before they are trusted
+# ---------------------------------------------------------------------------
+
+from types import SimpleNamespace  # noqa: E402
+
+from core.logger import get_trades_full  # noqa: E402
+
+
+def _pending_buy(db_path, qty=5):
+    api = FakeAlpaca(prices={"SPY": 100}, fill_mode="pending")
+    res = ex.submit_and_track(api, "stable", "SPY", "buy", qty, 100, "test", wait=False, db_path=db_path)
+    assert res.status == "new"
+    return api, res.order_id
+
+
+def _reconcile(api, db_path):
+    report = {}
+    still = ex.reconcile_open_orders(api, "stable", db_path, report=report)
+    return still, report
+
+
+def test_filled_report_with_the_quantity_field_absent_keeps_the_reservation(db_path):
+    api, oid = _pending_buy(db_path)
+    api.get_order = lambda _: SimpleNamespace(id=oid, status="filled", filled_avg_price="100")   # no filled_qty at all
+    still, report = _reconcile(api, db_path)
+    assert report["unverified"] and [o["status"] for o in still] == [ex.INCONSISTENT_FILL]
+    assert portfolio.available_budget("stable", db_path) == pytest.approx(500)
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == 0
+
+
+def test_unfilled_cancellation_is_not_a_contradiction(db_path):
+    api, oid = _pending_buy(db_path)
+    api.cancel_pending(oid)                          # "canceled" with a readable "0.0" filled
+    still, report = _reconcile(api, db_path)
+    assert still == [] and report["unverified"] == []
+    assert portfolio.available_budget("stable", db_path) == pytest.approx(1000)
+
+
+def test_quarantined_order_books_normally_once_the_broker_reports_consistently(db_path):
+    api, oid = _pending_buy(db_path)
+    api.orders[oid].update(status="filled", filled_qty=50, filled_avg_price=100)       # overfill: quarantined
+    _reconcile(api, db_path)
+    _reconcile(api, db_path)
+    api.orders[oid].update(status="filled", filled_qty=5, filled_avg_price=100)        # fresh, consistent evidence
+    still, report = _reconcile(api, db_path)
+    assert still == [] and report["unverified"] == []
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == pytest.approx(5)
+    assert portfolio.get_strategy_state("stable", db_path)["cash_budget"] == pytest.approx(500)
+    flagged = [r for r in get_trades_full("stable", db_path) if r["status"] == ex.INCONSISTENT_FILL]
+    assert len(flagged) == 1                         # journaled once, not every cycle
+
+
+@pytest.mark.parametrize("report", [dict(status="filled", filled_qty=None), dict(status="filled", filled_qty="0"),
+                                    dict(status="filled", filled_qty="50"), dict(status="filled", filled_qty="nan")],
+                         ids=["absent", "zero", "overfill", "nan"])
+def test_immediate_path_books_nothing_from_an_untrustworthy_report(db_path, monkeypatch, report):
+    api = FakeAlpaca(prices={"SPY": 100})
+    submit = api.submit_order
+
+    def reply(**kwargs):
+        order = submit(**kwargs)
+        return SimpleNamespace(id=order.id, filled_avg_price="100", **report)
+
+    monkeypatch.setattr(api, "submit_order", reply)
+    res = ex.submit_and_track(api, "stable", "SPY", "buy", 5, 100, "x", wait=False, db_path=db_path)
+    assert res.status == ex.INCONSISTENT_FILL and res.filled_qty == 0
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == 0
+    assert portfolio.available_budget("stable", db_path) == pytest.approx(500)        # reservation kept
+    assert [o["status"] for o in ex.unverified_orders("stable", db_path)] == [ex.INCONSISTENT_FILL]
+
+
+def test_partial_sells_book_each_increment_and_an_oversized_one_is_quarantined(db_path):
+    api = FakeAlpaca(prices={"SPY": 100})
+    ex.submit_and_track(api, "stable", "SPY", "buy", 5, 100, "seed", db_path=db_path, **FAST)
+    api.fill_mode = "pending"
+    sell = ex.submit_and_track(api, "stable", "SPY", "sell", 5, 100, "exit", wait=False, db_path=db_path)
+    api.set_price("SPY", 110)
+    api.fill_pending(sell.order_id, fraction=0.4)    # 2 sold @ 110
+    _reconcile(api, db_path)
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == pytest.approx(3)
+    api.set_price("SPY", 120)
+    api.fill_pending(sell.order_id)                  # remaining 3 sold @ 120
+    still, _ = _reconcile(api, db_path)
+    assert still == [] and portfolio.get_position_qty("stable", "SPY", db_path) == 0
+    assert portfolio.get_strategy_state("stable", db_path)["cash_budget"] == pytest.approx(1000 - 500 + 220 + 360)
+
+    # A sell report larger than what the ledger still owns is never booked or closed.
+    portfolio.record_order("stable", "SPY", "sell", 1, 120, "new", broker_order_id="ghost", db_path=db_path)
+    api.get_order = lambda oid: SimpleNamespace(id=oid, status="partially_filled", filled_qty="1",
+                                                filled_avg_price="120")
+    still, report = _reconcile(api, db_path)
+    assert [o["status"] for o in still] == [ex.INCONSISTENT_FILL] and report["unverified"]
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", None, "abc"])
+def test_unreadable_position_quantity_is_unknown_everywhere(db_path, value):
+    api = SimpleNamespace(get_position=lambda s: SimpleNamespace(qty=value, current_price="100"))
+    assert ex.broker_position_qty(api, "SPY") == (None, False)
+    assert ex.broker_quote(api, "SPY").status == "unknown"
+
+
+def test_selling_on_a_non_finite_broker_position_is_refused(db_path):
+    api = FakeAlpaca(prices={"SPY": 100})
+    ex.submit_and_track(api, "stable", "SPY", "buy", 1, 100, "seed", db_path=db_path, **FAST)
+    real = api.get_position
+    api.get_position = lambda s: SimpleNamespace(**{**vars(real(s)), "qty": "nan"})
+    res = ex.submit_and_track(api, "stable", "SPY", "sell", 1, 100, "exit", db_path=db_path, **FAST)
+    assert res.status == "refused" and _symbols(api, "sell") == []
+    assert portfolio.get_discrepancy_qty("stable", "SPY", db_path) == 0
+
+
+@pytest.mark.parametrize("qty,avg", [("nan", "100"), ("inf", "100"), ("1", "nan")])
+def test_adoption_never_books_non_finite_numbers(db_path, qty, avg):
+    portfolio.ensure_strategy_state("stable", db_path)
+    portfolio.adopt_position("stable", "SPY", float(qty), float(avg), db_path)
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == 0
+    assert portfolio.get_strategy_state("stable", db_path)["cash_budget"] == pytest.approx(1000)

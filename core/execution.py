@@ -116,16 +116,53 @@ def _order_fill_state(order):
         nothing may be booked from this response);
       * a price that is not a finite number > 0 -> None ("no price yet").
     float("nan") used to pass `if not fp` (NaN is truthy) and reach the ledger.
+    Review R2: a filled quantity that is ABSENT (missing, None or "") is
+    unreadable too. It used to read as 0, so a "filled" report without a
+    quantity closed the order and released its budget reservation.
     """
     status = str(_attr(order, "status", "unknown")).lower()
-    raw_q = _attr(order, "filled_qty", 0)
-    fq = 0.0 if raw_q in (None, "") else _finite_or_none(raw_q)
+    raw_q = _attr(order, "filled_qty", None)
+    fq = None if raw_q in (None, "") else _finite_or_none(raw_q)
     if fq is not None and fq < 0:
         fq = None
     fp = _finite_or_none(_attr(order, "filled_avg_price", None))
     if fp is not None and fp <= 0:
         fp = None
     return status, fq, fp
+
+
+def _fill_contradiction(status, fq, requested_qty):
+    """
+    Why a broker fill report cannot be trusted, or None (review R2). Nothing is
+    booked from such a report: the order stays open as INCONSISTENT_FILL, keeps
+    its budget reservation and blocks new entries until a consistent report
+    arrives or a human resolves it. A legitimate unfilled cancellation
+    ("canceled" / "expired" / "rejected" with a readable 0) is NOT a contradiction.
+    """
+    if fq is None:
+        return "no readable filled quantity in the broker report"
+    if status == "filled" and fq <= 1e-12:
+        return "broker reports the order filled with no filled quantity"
+    req = _finite_or_none(requested_qty)
+    if req is not None and req > 0 and fq > req * (1 + 1e-6) + 1e-9:
+        return f"broker reports {fq} filled on an order for {req}"
+    return None
+
+
+def _quarantine(strategy, o, broker_id, why, db_path, booked=None, avg=None):
+    """
+    Keeps order row `o` open as INCONSISTENT_FILL: nothing booked, reservation
+    kept, entries blocked (R1). Logged and journaled once, when the order enters
+    that state, so a report that stays wrong does not repeat every cycle.
+    """
+    if str(o.get("status") or "").lower() != INCONSISTENT_FILL:
+        print(f"[execution] {strategy} order {o['id']} {o['symbol']}: {why}; nothing booked, order kept open "
+              f"as {INCONSISTENT_FILL} for reconciliation")
+        log_trade(strategy, o["symbol"], "RECONCILE", 0, o.get("requested_qty") or 0, pnl=None,
+                  order_id=broker_id, status=INCONSISTENT_FILL, reason=why, db_path=db_path)
+    portfolio.update_order(o["id"], INCONSISTENT_FILL, broker_order_id=broker_id, db_path=db_path)
+    already = float(o.get("filled_qty") or 0.0)
+    return INCONSISTENT_FILL, already, avg if avg is not None else _finite_or_none(o.get("filled_avg_price"))
 
 
 def _exc_status_code(exc):
@@ -210,11 +247,13 @@ def broker_position_qty(api, broker_symbol):
             return 0.0, True
         print(f"[execution] broker position lookup for {broker_symbol} failed (unknown state): {e}")
         return None, False
-    try:
-        return float(pos.qty), True
-    except Exception as e:
-        print(f"[execution] broker position for {broker_symbol} unreadable: {e}")
+    qty = _finite_or_none(getattr(pos, "qty", None))
+    if qty is None:
+        # Review R2: NaN or infinity is not a quantity. It used to be "authoritative".
+        print(f"[execution] broker position for {broker_symbol} unreadable ({getattr(pos, 'qty', None)!r}); "
+              "treated as unknown")
         return None, False
+    return qty, True
 
 
 @dataclass
@@ -239,10 +278,10 @@ def broker_quote(api, broker_symbol):
             return BrokerQuote("absent", 0.0, None)
         print(f"[execution] broker position lookup for {broker_symbol} failed (unknown state): {e}")
         return BrokerQuote("unknown")
-    try:
-        qty = float(pos.qty)
-    except Exception as e:
-        print(f"[execution] broker position for {broker_symbol} unreadable: {e}")
+    qty = _finite_or_none(getattr(pos, "qty", None))
+    if qty is None:
+        print(f"[execution] broker position for {broker_symbol} unreadable ({getattr(pos, 'qty', None)!r}); "
+              "treated as unknown")
         return BrokerQuote("unknown")
     price = None
     try:
@@ -327,10 +366,9 @@ def _apply_order_state(strategy, o, border, db_path):
     """
     status, fq, fp = _order_fill_state(border)
     broker_id = str(_attr(border, "id", "") or "") or o.get("broker_order_id")
-    if fq is None:
-        print(f"[execution] {strategy} order {o['id']}: broker reported an unreadable filled quantity "
-              f"({_attr(border, 'filled_qty', None)!r}); nothing booked, order kept open")
-        return o.get("status") or "unresolved", float(o.get("filled_qty") or 0.0), None
+    why = _fill_contradiction(status, fq, o.get("requested_qty"))
+    if why:
+        return _quarantine(strategy, o, broker_id, why, db_path)
     already = float(o.get("filled_qty") or 0.0)
     prev_avg = _finite_or_none(o.get("filled_avg_price"))
     delta = fq - already
@@ -356,14 +394,11 @@ def _apply_order_state(strategy, o, border, db_path):
             print(f"[execution] {strategy} order {o['id']}: fill already booked by another reconciliation; skipped")
             return status, fq, fp
         except ValueError as e:
-            # A sell fill larger than the ledger: never let one bad order break every
-            # future cycle. Record it, mark the order terminal, and continue.
-            print(f"[execution] RECONCILE ERROR {strategy} {o['symbol']}: {e}")
-            log_trade(strategy, o["symbol"], "RECONCILE", 0, delta, pnl=None, order_id=broker_id,
-                      status="reconcile_error", reason=f"fill could not be booked: {e}", db_path=db_path)
-            portfolio.update_order(o["id"], "reconcile_error", filled_qty=fq, filled_avg_price=fp,
-                                   broker_order_id=broker_id, db_path=db_path)
-            return "reconcile_error", fq, fp
+            # A sell fill larger than the ledger (another strategy's shares, or a wrong
+            # ledger). Review R2: this used to close the order as "reconcile_error",
+            # showing the shares as filled although nothing was booked, and released
+            # it. It now stays open and unverified until a human resolves it (P-8).
+            return _quarantine(strategy, o, broker_id, f"broker fill could not be booked: {e}", db_path)
     elif delta < -tol:
         # The broker now reports LESS than was already booked: an out-of-order or
         # stale response. Never un-book a fill from it. A non-terminal report is
@@ -622,14 +657,11 @@ def submit_and_track(api, strategy, symbol, side, qty, signal_price, reason,
     status, filled_qty, filled_avg_price = _order_fill_state(order)
     realized = None
     booked_qty = 0.0
-    if filled_qty is None:
-        # Unreadable broker numbers (F-11): book nothing; the open order is reconciled later.
-        print(f"[execution] {strategy} {side} {symbol}: broker returned an unreadable filled quantity; "
-              "kept open for reconciliation")
-        filled_qty = 0.0
-        status = status if status not in TERMINAL_STATUSES else "unresolved"
-        portfolio.update_order(row_id, status, db_path=db_path)
-    elif filled_qty > 0 and filled_avg_price:
+    # Review R2: the same validation as the later reconciliation path. A missing or
+    # non-finite quantity, "filled" with nothing filled, or more filled than ordered
+    # books nothing (it was F-11's "unreadable" case only).
+    why = _fill_contradiction(status, filled_qty, qty)
+    if why is None and filled_qty > 0 and filled_avg_price:
         try:
             realized = portfolio.apply_fill(strategy, symbol, side, filled_qty, filled_avg_price, db_path=db_path,
                                             order_update=(row_id, status, filled_qty, filled_avg_price),
@@ -638,14 +670,21 @@ def submit_and_track(api, strategy, symbol, side, qty, signal_price, reason,
         except portfolio.FillAlreadyApplied:
             print(f"[execution] {strategy} {side} {symbol}: fill already booked by a concurrent reconciliation")
             realized = None
+        except ValueError as e:              # e.g. a sell larger than the ledger after a concurrent change
+            why = f"broker fill could not be booked: {e}"
         if side == "buy":
             realized = None
-    else:
+    elif why is None:
         # Nothing booked: keep filled_qty at 0 so a later reconcile books it when a price exists.
         # A fill without a price must stay OPEN locally ("awaiting_fill_price"), exactly as in
         # _apply_order_state; storing the broker's terminal "filled" here lost it (R-4).
         local_status = "awaiting_fill_price" if filled_qty > 0 else status
         portfolio.update_order(row_id, local_status, filled_avg_price=filled_avg_price, db_path=db_path)
+    if why is not None:
+        print(f"[execution] {strategy} {side} {qty} {symbol}: {why}; nothing booked, order kept open as "
+              f"{INCONSISTENT_FILL} for reconciliation")
+        portfolio.update_order(row_id, INCONSISTENT_FILL, db_path=db_path)
+        status, filled_qty = INCONSISTENT_FILL, 0.0
 
     log_trade(strategy, symbol, side.upper(), signal_price, qty, pnl=realized, reason=reason,
               signal_price=signal_price, order_id=order_id, status=status,
@@ -653,7 +692,9 @@ def submit_and_track(api, strategy, symbol, side, qty, signal_price, reason,
               strategy_position_before=owned_qty, account_position_before=account_qty_before,
               risk_state=risk_state, model_output=model_output, db_path=db_path)
 
-    if filled_qty > 0 and booked_qty <= 0:
+    if why is not None:
+        msg = f"{why}; nothing booked, kept open for reconciliation"
+    elif filled_qty > 0 and booked_qty <= 0:
         status = "awaiting_fill_price"
         msg = "broker reports a fill without a price; it will be booked when reconciled"
     elif status == "rejected":

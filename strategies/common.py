@@ -398,14 +398,21 @@ def fire_kill_switch(ctx, api, risk, marks):
     # process dies or the broker drops mid-liquidation, the strategy is already halted
     # and every later cycle (including after a restart) retries the follow-up liquidation.
     portfolio.set_halted(s, True, f"kill switch at {utcnow().isoformat()} drawdown {risk.drawdown:.2%}", ctx.db_path)
+    held = {sym: q for sym, (q, _, _) in portfolio.list_positions(s, db_path=ctx.db_path).items()}
     results = close_all_strategy_positions(api, s, marks, reason=f"KILL_SWITCH drawdown {risk.drawdown:.2%}",
                                            time_in_force=ctx.time_in_force, risk_state="critical", db_path=ctx.db_path,
                                            **ctx.exec_kw)
+    # Review R5: report what the liquidation achieved, not how many orders were attempted.
+    still_open = sorted(sym for sym, q in portfolio.list_positions(s, db_path=ctx.db_path).items() if q[0] > 1e-9)
+    outcome = (f"{len(held) - len(still_open)} of {len(held)} own positions confirmed closed"
+               + (f"; still open: {still_open} (retried every cycle while halted)" if still_open else ""))
+    for r in results:
+        print(f"[{s}] KILL SWITCH {r.symbol} -> {_exit_outcome(r, held.get(r.symbol, r.requested_qty))}")
     log_trade(s, "ALL", "KILL_SWITCH", 0, 0, pnl=None,
-              reason=f"Drawdown {risk.drawdown:.2%} from peak ${risk.peak:.2f}; closed {len(results)} own positions",
+              reason=f"Drawdown {risk.drawdown:.2%} from peak ${risk.peak:.2f}; {outcome}",
               risk_state="critical", db_path=ctx.db_path)
     ctx.alert(bot_name=s, alert_type="KILL SWITCH",
-              message=f"Kill switch triggered - {s} positions closed. Bot halted.", portfolio_value=risk.equity)
+              message=f"Kill switch triggered - {s}: {outcome}. Bot halted.", portfolio_value=risk.equity)
     return results
 
 
@@ -459,6 +466,23 @@ def _last_float(df, col):
     return v if math.isfinite(v) else None
 
 
+def _exit_outcome(res, owned_before):
+    """
+    What an exit order actually achieved, for logs, journal and alerts (review
+    R5). Only shares the ledger booked as sold count as closed; an attempt is
+    not a sale, and the anti-churn marker written after an attempt is not
+    proof of one either.
+    """
+    sold = float(getattr(res, "filled_qty", 0.0) or 0.0)
+    left = max(0.0, float(owned_before or 0.0) - sold)
+    if sold <= 1e-12:
+        detail = f": {res.message}" if getattr(res, "message", "") else ""
+        return f"NOT closed, exit {res.status}{detail}; still holding {owned_before}"
+    if left > 1e-9:
+        return f"partially closed: sold {sold}, still holding {left} (exit {res.status})"
+    return f"closed: sold {sold}"
+
+
 def _protective_exit_without_data(ctx, api, ticker, risk, exec_kw):
     """
     No market-data frame for `ticker` this cycle (fourth pass F-08). A HELD
@@ -482,11 +506,11 @@ def _protective_exit_without_data(ctx, api, ticker, risk, exec_kw):
         return "no-data"
     reason = "Stop loss" if stop else "Portfolio risk critical"
     res = close_strategy_position(api, s, ticker, mark,
-                                  reason=f"{reason} (emergency exit on broker quote; market data unavailable)",
+                                  reason=f"{reason} (emergency exit on broker quote; no usable market data)",
                                   risk_state=risk.level, time_in_force=ctx.time_in_force, db_path=ctx.db_path,
                                   **{**ctx.exec_kw, **exec_kw})
-    portfolio.set_signal_state(s, ticker, None, "SELL", ctx.db_path)
-    print(f"[{s}] {reason}: closed {ticker} on broker quote {mark:.4f} -> {res.status}")
+    portfolio.set_signal_state(s, ticker, None, "SELL", ctx.db_path)     # an attempt marker (anti-churn), not a sale
+    print(f"[{s}] {reason}: emergency exit {ticker} on broker quote {mark:.4f} -> {_exit_outcome(res, owned_qty)}")
     return "emergency-exit"
 
 
@@ -501,8 +525,14 @@ def trade_ticker(ctx, api, ticker, df, risk, multiplier=1.0, vix=None, allow_ent
 
     price = _last_float(df, "close")
     if price is None or price <= 0:
-        print(f"[{s}] invalid price for {ticker}; skipping")
-        return "bad-price"
+        # Review R5: a frame whose latest close is missing, zero or NaN carries no
+        # tradable signal, so nothing discretionary runs on it (no entry, no model
+        # decision, no momentum exit). A HELD position is still protected exactly
+        # as when no frame came back at all: stop loss and a confirmed kill switch
+        # on the validated broker quote. It used to be skipped outright.
+        print(f"[{s}] {ticker}: latest close unusable ({price!r}); protective checks only")
+        outcome = _protective_exit_without_data(ctx, api, ticker, risk, exec_kw)
+        return "bad-price" if outcome == "no-data" else outcome
     if ticker in getattr(risk, "suspect_symbols", ()):
         # The bar's price could not be validated and no independent quote exists:
         # act on nothing for this symbol (no stop, no signal) this cycle (T-06).
@@ -531,8 +561,8 @@ def trade_ticker(ctx, api, ticker, df, risk, multiplier=1.0, vix=None, allow_ent
         if check_stop_loss(s, avg_entry, price) or risk.kill_now:
             reason = "Stop loss" if check_stop_loss(s, avg_entry, price) else "Portfolio risk critical"
             res = close_strategy_position(api, s, ticker, price, reason=f"{reason} (emergency exit)", **log_kw)
-            portfolio.set_signal_state(s, ticker, current_bar, "SELL", ctx.db_path)
-            print(f"[{s}] {reason}: closed {ticker} -> {res.status}")
+            portfolio.set_signal_state(s, ticker, current_bar, "SELL", ctx.db_path)   # attempt marker, not a sale
+            print(f"[{s}] {reason}: emergency exit {ticker} -> {_exit_outcome(res, owned_qty)}")
             return "emergency-exit"
 
     # 2. Momentum exit (risky1): discretionary, subject to anti-churn rules.
@@ -543,7 +573,7 @@ def trade_ticker(ctx, api, ticker, df, risk, multiplier=1.0, vix=None, allow_ent
         if ok:
             res = close_strategy_position(api, s, ticker, price, reason="Momentum turned negative", **log_kw)
             portfolio.set_signal_state(s, ticker, current_bar, "SELL", ctx.db_path)
-            print(f"[{s}] Momentum exit {ticker} -> {res.status}")
+            print(f"[{s}] Momentum exit {ticker} -> {_exit_outcome(res, owned_qty)}")
             return "momentum-exit"
         print(f"[{s}] HOLD {ticker}: momentum exit deferred ({why})")
         return "hold-deferred"
@@ -633,7 +663,7 @@ def trade_ticker(ctx, api, ticker, df, risk, multiplier=1.0, vix=None, allow_ent
         res = close_strategy_position(api, s, ticker, price, reason=f"{decision.note or 'signal SELL'}",
                                       model_output=decision.model_output, **log_kw)
         portfolio.set_signal_state(s, ticker, current_bar, "SELL", ctx.db_path)
-        print(f"[{s}] SELL {ticker} @ signal ${price:.2f} -> {res.status}")
+        print(f"[{s}] SELL {ticker} @ signal ${price:.2f} -> {_exit_outcome(res, owned_qty)}")
         return f"sell-{res.status}"
 
     print(f"[{s}] HOLD {ticker}")

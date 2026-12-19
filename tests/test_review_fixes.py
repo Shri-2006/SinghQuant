@@ -7,6 +7,8 @@ with fresh broker evidence, restarts, concurrent writers, partial sells,
 rate-limit recovery and SIGTERM. Everything runs offline against fakes, on
 temporary databases, with dummy keys.
 """
+import itertools
+
 import pytest
 
 from core import execution as ex, portfolio
@@ -455,3 +457,103 @@ def test_sigterm_during_a_rate_limit_wait_stops_promptly(db_path):
     assert not res.watchdog_failures
     assert clock.t < 150 + 60                                    # returned within the next chunk
     assert res.log[-1].endswith("stopped cleanly")
+
+
+# ---------------------------------------------------------------------------
+# R5: held positions stay protected on a malformed frame; exits are reported as they are
+# ---------------------------------------------------------------------------
+
+from strategies.common import evaluate_risk, fire_kill_switch  # noqa: E402
+
+
+def _held_spy(db_path, qty=1, **api_kw):
+    api = FakeAlpaca(prices={"SPY": 100}, **api_kw)
+    ex.submit_and_track(api, "stable", "SPY", "buy", qty, 100, "seed", db_path=db_path, **FAST)
+    return api
+
+
+def _bad_close(value):
+    frame = make_featured_df(price=100)
+    frame.loc[frame.index[-1], "close"] = value
+    return frame
+
+
+def test_partial_protective_exit_is_reported_as_partial_and_finished_later(db_path, capsys):
+    api = _held_spy(db_path, qty=2)
+    api.set_price("SPY", 90)
+    api.fill_mode, api.partial_fraction = "partial", 0.5
+    tick = itertools.count(0, 30)                     # simulated clock: the fill wait times out at once
+    ctx = make_ctx("stable", api, {"SPY": _bad_close(float("nan"))}, db_path=db_path,
+                   exec_kw=dict(FAST, clock_fn=lambda: next(tick)))
+    assert run_cycle(ctx, api, **FAST)["tickers"]["SPY"] == "emergency-exit"
+    out = capsys.readouterr().out
+    assert "partially closed: sold 1.0, still holding 1.0" in out and "closed SPY" not in out
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == pytest.approx(1)
+    # The rest fills at the broker; the stop then finishes the position.
+    oid = [o for o in api.orders if api.orders[o]["side"] == "sell"][0]
+    api.fill_pending(oid)
+    api.fill_mode = "fill"
+    run_cycle(ctx, api, **FAST)
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == 0
+
+
+def test_a_rejected_stop_is_retried_next_cycle_despite_the_attempt_marker(db_path):
+    api = _held_spy(db_path)
+    api.set_price("SPY", 90)
+    api.fill_mode = "reject"
+    ctx = make_ctx("stable", api, {"SPY": _bad_close(0.0)}, db_path=db_path)
+    run_cycle(ctx, api, **FAST)
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == 1
+    api.fill_mode = "fill"
+    run_cycle(ctx, api, **FAST)                           # same bar, marker says SELL: the stop still runs
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == 0
+    assert _symbols(api, "sell") == ["SPY", "SPY"]
+
+
+def test_invalid_close_without_a_usable_broker_quote_does_nothing(db_path):
+    api = _held_spy(db_path)
+    api.fail_get_position = TimeoutError("position lookup timed out")
+    ctx = make_ctx("stable", api, {"SPY": _bad_close(float("nan"))}, db_path=db_path)
+    result = run_cycle(ctx, api, **FAST)
+    assert result["tickers"]["SPY"] == "bad-price"
+    assert _symbols(api, "sell") == [] and portfolio.get_position_qty("stable", "SPY", db_path) == 1
+
+
+@pytest.mark.parametrize("bad", [float("nan"), 0.0, -1.0, float("inf")])
+def test_no_discretionary_decision_runs_on_a_malformed_frame(db_path, bad):
+    api = FakeAlpaca(prices={"SPY": 100})
+    decisions = []
+
+    def decide(*args):
+        decisions.append(args[1])
+        return always("BUY")(*args)
+
+    ctx = make_ctx("stable", api, {"SPY": _bad_close(bad)}, decide=decide, db_path=db_path)
+    result = run_cycle(ctx, api, **FAST)
+    assert result["tickers"]["SPY"] == "bad-price" and decisions == [] and api.submitted == []
+
+
+def test_kill_switch_reports_only_confirmed_closes(db_path):
+    api = FakeAlpaca(prices={"SPY": 500.0, "QQQ": 100.0})
+    ex.submit_and_track(api, "stable", "SPY", "buy", 0.4, 500.0, "x", db_path=db_path, **FAST)
+    ex.submit_and_track(api, "stable", "QQQ", "buy", 1, 100.0, "x", db_path=db_path, **FAST)
+    alerts = []
+    ctx = make_ctx("stable", api, {"SPY": None, "QQQ": None}, db_path=db_path,
+                   alert=lambda **kw: alerts.append(kw["message"]))
+    marks = {"SPY": 100.0, "QQQ": 100.0}
+    evaluate_risk(ctx, marks, verify_mark=lambda s: marks[s])
+    risk = evaluate_risk(ctx, marks, verify_mark=lambda s: marks[s])
+    assert risk.kill_now
+    api.set_price("SPY", 100.0)
+    real_submit = api.submit_order
+
+    def reject_qqq(**kw):
+        if kw["symbol"] == "QQQ":
+            raise FakeAPIError("order rejected by broker", 403)
+        return real_submit(**kw)
+
+    api.submit_order = reject_qqq
+    fire_kill_switch(ctx, api, risk, marks)
+    reason = get_trades_full("stable", db_path)[-1]["reason"]
+    assert "1 of 2 own positions confirmed closed; still open: ['QQQ']" in reason
+    assert "still open: ['QQQ']" in alerts[-1]

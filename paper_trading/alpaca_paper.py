@@ -12,7 +12,9 @@ from core.config import (ALPACA_PAPER_URL, ALPACA_LIVE_URL, PAPER_MODE, ALLOW_LI
                          ALPACA_KEYS_PER_STRATEGY, LIVE_TRADING_OPT_IN_VALUE,
                          BROKER_CONNECT_TIMEOUT_SECONDS, BROKER_READ_TIMEOUT_SECONDS,
                          ALPACA_REQUESTS_PER_MINUTE)
-from core.ratelimit import shared_limiter, parse_retry_after, ShutdownRequested
+from core import ratelimit
+from core.ratelimit import (shared_limiter, parse_retry_after, ShutdownRequested, RateLimitWaitExceeded,
+                            MAX_SINGLE_WAIT_SECONDS)
 
 
 class LiveTradingBlocked(RuntimeError):
@@ -61,8 +63,12 @@ class GuardedSession(requests.Session):
     def request(self, method, url, *args, **kwargs):
         if kwargs.get("timeout") is None:
             kwargs["timeout"] = self.default_timeout
-        if self.limiter is not None and not self.limiter.acquire(self.stop_event):
-            raise ShutdownRequested(f"{method} {url} not sent: shutdown requested during rate-limit wait")
+        if self.limiter is not None and not self.limiter.acquire(self.stop_event, max_wait=MAX_SINGLE_WAIT_SECONDS):
+            stop = self.stop_event if self.stop_event is not None else ratelimit._SHUTDOWN
+            if stop is not None and stop.is_set():
+                raise ShutdownRequested(f"{method} {url} not sent: shutdown requested during rate-limit wait")
+            raise RateLimitWaitExceeded(f"{method} {url} not sent: rate-limit wait would exceed "
+                                        f"{MAX_SINGLE_WAIT_SECONDS:.0f}s (review R4)")
         resp = super().request(method, url, *args, **kwargs)
         if self.limiter is not None:
             if resp.status_code == 429:

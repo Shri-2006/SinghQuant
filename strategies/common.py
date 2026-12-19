@@ -39,6 +39,7 @@ from core.execution import (submit_and_track, close_strategy_position, close_all
                             reconcile_open_orders, to_broker_symbol, BrokerQuote, broker_quote,
                             record_discrepancy, unverified_orders)
 from core.logger import log_trade, log_heartbeat, log_fault_status
+from core.ratelimit import set_wait_progress
 from core.resilience import (ServiceHealth, LogThrottle, classify_exception, backoff_delay, short_error,
                              STORAGE_BUSY)
 from metrics.risk_manager import (atr_as_fraction, risk_level_from_drawdown, get_position_size,
@@ -1203,7 +1204,36 @@ def _degraded_wait(ctx, secs, sleep_fn):
     _chunked_wait(ctx, secs, sleep_fn, "DEGRADED")
 
 
+def _wait_progress(ctx, limiter):
+    """
+    Liveness from the strategy's OWN thread while it waits on a shared rate
+    limiter (review R4): a planned wait is not a hang. DEGRADED while the
+    limiter is cooling down after a 429. Suppressed while the strategy is
+    faulting, like every progress heartbeat (F-02). A thread hung anywhere
+    else never gets here, and one acquire() waits at most
+    ratelimit.MAX_SINGLE_WAIT_SECONDS, so this cannot keep a stuck thread alive.
+    """
+    try:
+        _progress_heartbeat(ctx, "DEGRADED" if limiter.cooling_down() > 0 else None)
+    except Exception as e:          # storage trouble: liveness goes stale and the watchdog sees it
+        _throttle(ctx)(f"{ctx.name}:wait-hb", f"[{ctx.name}] heartbeat during a rate-limit wait failed: "
+                                              f"{short_error(e)}")
+
+
 def run_forever(ctx, api=None, sleep_fn=None, max_cycles=None, stop_event=None):
+    """
+    Main loop used by run.py threads. See _run_forever. The thread's rate-limit
+    progress callback (review R4) is registered for the duration of the loop
+    only, so it can never outlive it.
+    """
+    set_wait_progress(lambda limiter: _wait_progress(ctx, limiter))
+    try:
+        return _run_forever(ctx, api, sleep_fn, max_cycles, stop_event)
+    finally:
+        set_wait_progress(None)
+
+
+def _run_forever(ctx, api=None, sleep_fn=None, max_cycles=None, stop_event=None):
     """
     Main loop used by run.py threads. `max_cycles` is for tests.
 

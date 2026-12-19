@@ -6,7 +6,9 @@ from datetime import datetime, timedelta
 from core.config import (POLYGON_API_KEY, POLYGON_API_KEY_RISKY1, POLYGON_API_KEY_RISKY2,
                          MARKET_DATA_CONNECT_TIMEOUT_SECONDS, MARKET_DATA_READ_TIMEOUT_SECONDS,
                          POLYGON_REQUESTS_PER_MINUTE)
-from core.ratelimit import shared_limiter, parse_retry_after, ShutdownRequested
+from core import ratelimit
+from core.ratelimit import (shared_limiter, parse_retry_after, ShutdownRequested, RateLimitWaitExceeded,
+                            MAX_SINGLE_WAIT_SECONDS)
 
 _CLIENTS = {}
 _CLIENTS_LOCK = threading.Lock()
@@ -32,8 +34,11 @@ def _limited_pool(limiter, headers):
 
     class LimitedPoolManager(urllib3.PoolManager):
         def urlopen(self, method, url, redirect=True, **kw):
-            if not limiter.acquire():
-                raise ShutdownRequested(f"{method} market data request not sent: shutdown requested")
+            if not limiter.acquire(max_wait=MAX_SINGLE_WAIT_SECONDS):
+                if ratelimit._SHUTDOWN is not None and ratelimit._SHUTDOWN.is_set():
+                    raise ShutdownRequested(f"{method} market data request not sent: shutdown requested")
+                raise RateLimitWaitExceeded(f"{method} market data request not sent: rate-limit wait would "
+                                            f"exceed {MAX_SINGLE_WAIT_SECONDS:.0f}s")
             resp = super().urlopen(method, url, redirect=redirect, **kw)
             if resp.status == 429:
                 limiter.penalize(parse_retry_after(resp.headers.get("Retry-After")))

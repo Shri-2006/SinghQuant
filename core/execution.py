@@ -41,6 +41,8 @@ from typing import Optional
 from core import portfolio
 from core.config import ORDER_FILL_TIMEOUT_SECONDS
 from core.logger import log_trade
+from core.ratelimit import ShutdownRequested
+from core.resilience import classify_exception
 
 # Single source of truth for final order states (remediation R-4): everything
 # else, including broker states this code has never seen, is treated as open.
@@ -465,6 +467,10 @@ def _apply_order_state(strategy, o, border, db_path):
     return status, fq, prev_avg
 
 
+# (strategy, db_path) -> position in the open-order list where the next pass starts (review R4)
+_RECONCILE_START = {}
+
+
 def reconcile_open_orders(api, strategy, db_path=None, report=None):
     """
     Refreshes every locally-open order from the broker and applies any fill
@@ -478,11 +484,39 @@ def reconcile_open_orders(api, strategy, db_path=None, report=None):
         "submitting"). While any exist the strategy opens no new entry;
       * "stale": those orders unverified for longer than
         UNRESOLVED_ORDER_ALERT_SECONDS (alerted; NEVER released by age).
+      * "deferred": ids not looked up in this pass (see below).
+
+    Review R4: a pass is bounded. When a lookup fails because the broker is
+    unreachable or rate-limiting (or a shutdown was requested), the remaining
+    orders are NOT queried in this pass: each further lookup would only wait
+    out the same cooldown (seven orders under a 300 s Retry-After kept the
+    startup pass silent past the watchdog limit). They stay open and count as
+    unverified, so entries stay blocked. The next pass starts with the order
+    after the one that failed, so every order gets its turn (fair retry).
     """
     still_open = []
-    unverified, stale = [], []
-    for o in portfolio.open_orders(strategy, db_path=db_path):
+    unverified, stale, deferred = [], [], []
+    orders = portfolio.open_orders(strategy, db_path=db_path)
+    key = (strategy, db_path)
+    start = _RECONCILE_START.get(key, 0) % len(orders) if orders else 0
+    orders = orders[start:] + orders[:start]
+    stop_at = None
+    for i, o in enumerate(orders):
+        if stop_at is not None:
+            still_open.append(dict(o))
+            unverified.append(o["id"])
+            deferred.append(o["id"])
+            continue
         border, err = _fetch_broker_order(api, o)
+        if border is not None:
+            pass
+        elif isinstance(err, ShutdownRequested):
+            stop_at = i                   # stopping: no state change, nothing more looked up
+            still_open.append(dict(o))
+            unverified.append(o["id"])
+            continue
+        elif not _is_not_found(err) and classify_exception(err) is not None:
+            stop_at = i                   # broker unreachable or rate-limiting: defer the rest
         if border is None:
             if err is not None and _is_not_found(err):
                 if not o.get("broker_order_id") and _age_hours(o.get("submitted_at")) * 60 < UNKNOWN_ORDER_GRACE_MINUTES:
@@ -521,9 +555,15 @@ def reconcile_open_orders(api, strategy, db_path=None, report=None):
                 unverified.append(o["id"])
                 if _age_hours(o.get("submitted_at")) * 3600 >= UNRESOLVED_ORDER_ALERT_SECONDS:
                     stale.append(o)
+    if stop_at is not None and orders:
+        _RECONCILE_START[key] = (start + stop_at + 1) % len(orders)
+        if deferred:
+            print(f"[execution] {strategy}: broker unavailable during order reconciliation; {len(deferred)} "
+                  "order(s) deferred to the next pass")
     if report is not None:
         report["unverified"] = unverified
         report["stale"] = stale
+        report["deferred"] = deferred
     return still_open
 
 

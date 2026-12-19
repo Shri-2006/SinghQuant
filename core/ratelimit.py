@@ -40,10 +40,49 @@ from email.utils import parsedate_to_datetime
 from core.config import RATE_LIMIT_COOLDOWN_SECONDS, RATE_LIMIT_COOLDOWN_MAX_SECONDS
 
 WAIT_CHUNK_SECONDS = 1.0
+# Independent review R4. A thread waiting in acquire() is deliberately waiting,
+# not hung: every WAIT_PROGRESS_SECONDS of waiting it runs the progress callback
+# its own thread registered (set_wait_progress), which refreshes its liveness.
+# A single acquire() never waits longer than MAX_SINGLE_WAIT_SECONDS (the
+# longest cooldown plus one window), so this can never keep a thread that is
+# stuck waiting looking alive for ever; a hang anywhere else reports nothing.
+WAIT_PROGRESS_SECONDS = 60.0
+MAX_SINGLE_WAIT_SECONDS = RATE_LIMIT_COOLDOWN_MAX_SECONDS + 60.0
+# Repeated 429s without Retry-After double the cooldown up to the cap; the
+# exponent is bounded so the doubling can never overflow (2**1024 did).
+_MAX_DOUBLINGS = 30
 
 
 class ShutdownRequested(Exception):
     """Raised by callers when a rate-limit wait was abandoned because the process is stopping."""
+
+
+class RateLimitWaitExceeded(Exception):
+    """
+    Raised by callers when a request was not sent because its rate-limit wait
+    would exceed MAX_SINGLE_WAIT_SECONDS. Classified like an HTTP 429 (the
+    status_code attribute): the caller degrades and retries later.
+    """
+    status_code = 429
+
+
+_LOCAL = threading.local()
+
+
+def set_wait_progress(callback):
+    """
+    Registers `callback(limiter)` for the CALLING thread only (None clears it).
+    acquire() runs it about every WAIT_PROGRESS_SECONDS while this thread waits.
+    Strategy threads use it to keep their own liveness heartbeat fresh during a
+    long planned wait (review R4); no other thread can refresh it for them.
+    """
+    _LOCAL.progress = callback
+
+
+def _report_progress(limiter):
+    callback = getattr(_LOCAL, "progress", None)
+    if callback is not None:
+        callback(limiter)
 
 
 # The process-wide shutdown event (run.py registers its stop event here), used
@@ -141,7 +180,7 @@ class RateLimiter:
         exceeded) first. Never holds the lock while waiting.
         """
         stop_event = stop_event if stop_event is not None else _SHUTDOWN
-        waited = 0.0
+        waited = since_progress = 0.0
         while True:
             if stop_event is not None and stop_event.is_set():
                 return False
@@ -164,6 +203,10 @@ class RateLimiter:
             else:
                 time.sleep(chunk)
             waited += chunk
+            since_progress += chunk
+            if since_progress >= WAIT_PROGRESS_SECONDS:
+                since_progress = 0.0
+                _report_progress(self)
 
     def penalize(self, retry_after=None):
         """
@@ -176,7 +219,8 @@ class RateLimiter:
             if retry_after is not None and math.isfinite(retry_after) and retry_after >= 0:
                 cool = min(float(retry_after), self.cooldown_max)
             else:
-                cool = min(self.cooldown * (2 ** (self._consecutive_429 - 1)), self.cooldown_max)
+                doublings = min(self._consecutive_429 - 1, _MAX_DOUBLINGS)
+                cool = min(self.cooldown * (2.0 ** doublings), self.cooldown_max)
             self._blocked_until = max(self._blocked_until, self.clock() + cool)
             return cool
 

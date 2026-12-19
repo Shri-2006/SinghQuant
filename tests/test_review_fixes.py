@@ -334,3 +334,124 @@ def test_a_restarted_reconciler_resumes_from_the_stored_row(db_path):
     _reconcile(api, db_path)                                     # a fresh reconciliation finishes it
     assert portfolio.get_position_qty("stable", "SPY", db_path) == pytest.approx(5)
     assert portfolio.open_orders("stable", db_path=db_path) == []
+
+
+# ---------------------------------------------------------------------------
+# R4: the watchdog stays meaningful while the broker is rate-limiting
+# ---------------------------------------------------------------------------
+
+from core import ratelimit  # noqa: E402
+from core.config import WATCHDOG_HANG_SECONDS  # noqa: E402
+from core.ratelimit import RateLimiter, RateLimitWaitExceeded  # noqa: E402
+from tests.fakes import FakeAPIError  # noqa: E402
+from tests.outage_sim import SimClock, simulate  # noqa: E402
+
+
+def test_penalty_saturates_and_resets_after_a_success():
+    clock = [0.0]
+    lim = RateLimiter("test", 150, clock=lambda: clock[0])
+    delays = [lim.penalize() for _ in range(2000)]
+    assert delays[:3] == [60, 120, 240] and max(delays) == lim.cooldown_max
+    lim.success()
+    assert lim.penalize() == 60                      # a successful request starts the doubling again
+
+
+def test_a_request_whose_wait_would_exceed_the_bound_is_not_sent(monkeypatch):
+    import requests
+    from paper_trading.alpaca_paper import GuardedSession
+    from core.resilience import classify_exception, RATE_LIMITED
+    sent = []
+    monkeypatch.setattr(requests.Session, "request", lambda *a, **k: sent.append(a))
+    clock = [0.0]
+    lim = RateLimiter("alpaca", 150, clock=lambda: clock[0], sleep=lambda dt: clock.__setitem__(0, clock[0] + dt),
+                      cooldown_max=10_000)
+    lim.penalize(5000)                               # far beyond MAX_SINGLE_WAIT_SECONDS
+    with pytest.raises(RateLimitWaitExceeded) as e:
+        GuardedSession(limiter=lim).request("GET", "https://example.invalid/v2/orders/1")
+    assert sent == [] and clock[0] == 0.0            # gave up at once, sent nothing
+    assert classify_exception(e.value) == RATE_LIMITED
+
+
+def _three_pending(db_path):
+    api = FakeAlpaca(prices={"SPY": 100, "QQQ": 100, "IWM": 100}, fill_mode="pending")
+    for sym in api.prices:
+        ex.submit_and_track(api, "stable", sym, "buy", 1, 100, "seed", wait=False, db_path=db_path)
+    return api
+
+
+def test_a_rate_limited_pass_stops_early_and_every_order_gets_its_turn(db_path):
+    api = _three_pending(db_path)
+    looked_up = []
+
+    def throttled(order_id):
+        looked_up.append(api.orders[order_id]["symbol"])
+        raise FakeAPIError("too many requests", 429)
+
+    api.get_order = throttled
+    for _ in range(3):
+        report = {}
+        still = ex.reconcile_open_orders(api, "stable", db_path, report=report)
+        assert len(still) == 3 and len(report["unverified"]) == 3 and len(report["deferred"]) == 2
+    assert sorted(looked_up) == ["IWM", "QQQ", "SPY"]           # one lookup per pass, each order once
+    assert ex.submit_and_track(api, "stable", "DIA", "buy", 1, 100, "x", db_path=db_path).status == "refused"
+
+
+def _storm(db_path, storm_until, hang_after=None, stop_at=None, duration=6 * 3600):
+    """Three orders filled at the broker; every lookup goes through a real limiter on simulated time,
+    and the broker answers 429 (Retry-After 300) until `storm_until`."""
+    api = _three_pending(db_path)
+    for oid in list(api.orders):
+        api.fill_pending(oid)
+    clock, hooks = SimClock(), {}
+    lim = RateLimiter("alpaca", 150, clock=clock.monotonic, sleep=lambda dt: hooks["sleep"](dt))
+    real_get = api.get_order
+
+    def get_order(order_id):
+        if not lim.acquire(hooks["stop"]):
+            raise ratelimit.ShutdownRequested("stopping")
+        if hang_after is not None and clock.t >= hang_after:
+            while not hooks["stop"].is_set():          # blocked in a read with no timeout: a real hang
+                hooks["sleep"](60)
+            raise ratelimit.ShutdownRequested("stopping")
+        if clock.t < storm_until:
+            lim.penalize(300)
+            raise FakeAPIError("too many requests", 429)
+        lim.success()
+        return real_get(order_id)
+
+    api.get_order = get_order
+    ctx = make_ctx("stable", api, {s: None for s in api.prices}, db_path=db_path, cycle_sleep=60)
+
+    def tick(t):
+        if stop_at is not None and t >= stop_at:
+            hooks["stop"].set()
+
+    res = simulate(ctx, api, clock, duration, db_path, hooks=hooks, on_tick=tick)
+    return api, clock, res
+
+
+def test_rate_limit_storm_never_trips_the_watchdog_and_recovers(db_path):
+    api, clock, res = _storm(db_path, storm_until=2 * 3600)
+    assert not res.watchdog_failures
+    assert res.max_heartbeat_age <= ratelimit.MAX_SINGLE_WAIT_SECONDS + 120
+    for sym in ("SPY", "QQQ", "IWM"):                            # every fill booked once the storm ended
+        assert portfolio.get_position_qty("stable", sym, db_path) == pytest.approx(1)
+    assert portfolio.open_orders("stable", db_path=db_path) == []
+    assert res.heartbeats[-1][2] == 1                            # ready again at the end
+    assert any(status == "DEGRADED" for t, status, _r, _d in res.heartbeats if t < 2 * 3600)
+    assert getattr(ratelimit._LOCAL, "progress", None) is None   # the callback did not outlive the loop
+
+
+def test_a_genuine_hang_during_a_rate_limit_storm_is_still_detected(db_path):
+    api, clock, res = _storm(db_path, storm_until=10 * 3600, hang_after=1200)
+    failures = res.watchdog_failures
+    assert failures and failures[0][2] == ["stable"]
+    last_alive = max(t for t, *_ in res.heartbeats if t <= 1200 + ratelimit.MAX_SINGLE_WAIT_SECONDS)
+    assert failures[0][0] <= last_alive + WATCHDOG_HANG_SECONDS + 600
+
+
+def test_sigterm_during_a_rate_limit_wait_stops_promptly(db_path):
+    api, clock, res = _storm(db_path, storm_until=10 * 3600, stop_at=150)
+    assert not res.watchdog_failures
+    assert clock.t < 150 + 60                                    # returned within the next chunk
+    assert res.log[-1].endswith("stopped cleanly")

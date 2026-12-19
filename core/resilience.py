@@ -97,7 +97,7 @@ def _is_timeout(e):
 def _is_network(e):
     names = {c.__name__ for c in type(e).__mro__}
     if names & {"NameResolutionError", "NewConnectionError", "ProtocolError", "MaxRetryError", "ProxyError",
-                "SSLError", "ChunkedEncodingError"}:
+                "SSLError", "ChunkedEncodingError", "ContentDecodingError", "IncompleteRead"}:
         return True
     if isinstance(e, (socket.gaierror, ConnectionError)):
         return True
@@ -136,6 +136,12 @@ def classify_exception(exc):
             return SERVER_ERROR
         if names & _CONNECT_FAILURE_NAMES or isinstance(e, socket.gaierror):
             return NETWORK
+        if "RequestException" in names and "JSONDecodeError" in names:
+            # requests' Response.json() failed: the service (or something in front of it:
+            # a captive portal, an ISP DNS-redirect page, a proxy error page) answered
+            # with a body that is not JSON. External, never a bug in this process. A
+            # local json.JSONDecodeError (no RequestException) is still a fault.
+            return SERVER_ERROR
         if isinstance(e, sqlite3.OperationalError):
             return STORAGE_BUSY if ("locked" in text or "busy" in text) else None
         if _is_timeout(e):

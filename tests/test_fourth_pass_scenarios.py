@@ -477,3 +477,52 @@ def test_outage_simulation_tool_never_writes_into_an_existing_database(tmp_path)
     proc = _run_tool("--both-down", "1:2", "--keep-db", str(existing))
     assert proc.returncode == 2
     assert existing.read_bytes() == b"not to be touched"
+
+
+# ---------------------------------------------------------------------------
+# Outage vs internal fault: what classify_exception treats as external
+# ---------------------------------------------------------------------------
+
+def _classification_cases():
+    import http.client
+    import json
+    import socket
+    import sqlite3
+    import ssl
+    from urllib3.exceptions import MaxRetryError, ProtocolError, SSLError as U3SSLError
+    from core.resilience import NETWORK, TIMEOUT, SERVER_ERROR, STORAGE_BUSY
+    resp = requests.Response()
+    resp.status_code, resp._content = 200, b"<html>Please sign in to the network</html>"
+    try:
+        resp.json()
+    except Exception as e:          # requests.exceptions.JSONDecodeError
+        portal = e
+    return [
+        ("dns", socket.gaierror(-3, "Temporary failure in name resolution"), NETWORK),
+        ("dns via urllib3", dns_error("paper-api.alpaca.markets"), NETWORK),
+        ("tls handshake", requests.exceptions.SSLError("EOF occurred in violation of protocol"), NETWORK),
+        ("tls via urllib3", MaxRetryError(None, "/v2/clock", U3SSLError("bad handshake")), NETWORK),
+        ("cert verify", ssl.SSLCertVerificationError("certificate verify failed"), NETWORK),
+        ("connection reset", ProtocolError("Connection aborted.", ConnectionResetError(104, "reset")), NETWORK),
+        ("remote closed", http.client.RemoteDisconnected("Remote end closed connection"), NETWORK),
+        ("truncated body", http.client.IncompleteRead(b"partial"), NETWORK),
+        ("chunked", requests.exceptions.ChunkedEncodingError("Connection broken"), NETWORK),
+        ("bad gzip", requests.exceptions.ContentDecodingError("incorrect header check"), NETWORK),
+        ("network unreachable", OSError(101, "Network is unreachable"), NETWORK),
+        ("socket timeout", socket.timeout("timed out"), TIMEOUT),
+        ("captive portal html", portal, SERVER_ERROR),
+        ("db locked", sqlite3.OperationalError("database is locked"), STORAGE_BUSY),
+        # internal faults: must stay visible to the watchdog
+        ("value error", ValueError("could not convert string to float"), None),
+        ("key error", KeyError("close"), None),
+        ("type error", TypeError("unsupported operand"), None),
+        ("local json", json.JSONDecodeError("Expecting value", "", 0), None),
+        ("request body not json", requests.exceptions.InvalidJSONError("Out of range float values"), None),
+        ("schema", sqlite3.OperationalError("no such table: positions"), None),
+    ]
+
+
+@pytest.mark.parametrize("name,exc,expected", _classification_cases(), ids=[c[0] for c in _classification_cases()])
+def test_outage_and_fault_classification(name, exc, expected):
+    from core.resilience import classify_exception
+    assert classify_exception(exc) == expected

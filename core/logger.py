@@ -402,6 +402,19 @@ def log_heartbeat(strategy, status="RUNNING", db_path=None, ready=None, degraded
         ''', (strategy, utc_now_iso(), status, None if ready is None else int(bool(ready)), degraded_reason))
 
 
+def log_fault_status(strategy, reason, db_path=None):
+    """
+    Records an INTERNAL fault for operators (status FAULT, ready 0, reason)
+    WITHOUT refreshing last_seen (fourth pass F-02). Liveness is proof that
+    cycles complete; a strategy whose cycles keep failing on a programming
+    error must go stale so the watchdog still detects it. Never creates a
+    heartbeat row (a strategy that never completed a cycle has no liveness).
+    """
+    with db_connection(db_path) as conn:
+        conn.execute('UPDATE heartbeat SET status = ?, ready = 0, degraded_reason = ? WHERE strategy = ?',
+                     ("FAULT", reason, strategy))
+
+
 def get_heartbeat(strategy, db_path=None):
     """Returns (last_seen, status) for a strategy, or None if it has never run."""
     with db_connection(db_path) as conn:

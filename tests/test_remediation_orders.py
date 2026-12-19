@@ -91,9 +91,12 @@ def test_unresolved_entry_is_not_duplicated_on_later_cycles(db_path):
     ctx = make_ctx("stable", api, {"SPY": make_featured_df(price=100.0, atr=1.5)}, decide=always("BUY"), db_path=db_path)
     assert run_cycle(ctx, api, **FAST)["tickers"]["SPY"] == "buy-unresolved"
     api.submit_exc = None
-    assert run_cycle(ctx, api, **FAST)["tickers"]["SPY"] == "buy-refused"         # open order blocks a duplicate
+    # The unresolved order blocks a duplicate. Since fourth pass F-06 an order whose
+    # broker state cannot be established also blocks every NEW entry (the cycle
+    # reports "entry-blocked" before reaching the per-symbol open-order refusal).
+    assert run_cycle(ctx, api, **FAST)["tickers"]["SPY"] in ("buy-refused", "entry-blocked")
     ctx.fetch_frame = lambda t: make_featured_df(price=100.0, atr=1.5)             # even on a new bar
-    assert run_cycle(ctx, api, **FAST)["tickers"]["SPY"] == "buy-refused"
+    assert run_cycle(ctx, api, **FAST)["tickers"]["SPY"] in ("buy-refused", "entry-blocked")
     assert len(api.submitted) == 1
     api.lookup_exc = None
     out = run_cycle(ctx, api, **FAST)["tickers"]["SPY"]

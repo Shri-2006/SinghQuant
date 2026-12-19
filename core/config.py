@@ -201,7 +201,64 @@ PAUSED_HEARTBEAT_SECONDS = 300        # a market-closed sleep still writes a hea
 WATCHDOG_INTERVAL_SECONDS = 30        # how often run.py checks its strategy threads
 WATCHDOG_HANG_SECONDS = 1800          # alive thread with no heartbeat for this long = hung
 SHUTDOWN_GRACE_SECONDS = 45           # SIGTERM: time allowed for threads to finish (compose grants 60)
-CRASH_LOOP_WINDOW_SECONDS = 3600      # unclean exits are counted over this window
+# Fourth pass F-03: unclean exits are counted by when they ENDED, over a window
+# long enough to hold MAX_WATCHDOG_RESTARTS hang detections (each needs
+# WATCHDOG_HANG_SECONDS). The old 3600 s window, counted by start time, could
+# never hold more than two 30-minute hang exits, so neither SAFE MODE nor the
+# restart budget was reachable by repeated hangs (December 18 incident).
+CRASH_LOOP_WINDOW_SECONDS = 6 * 3600  # unclean exits that ENDED within this window are counted
 SAFE_MODE_AFTER_UNCLEAN_EXITS = 3     # this many recent unclean exits -> persistent SAFE MODE (no new entries)
 MAX_WATCHDOG_RESTARTS = 5             # beyond this many, a dead thread no longer exits the process (no endless loop)
 FATAL_STARTUP_EXIT_DELAY_SECONDS = 300  # a fatal config error waits before exiting so restarts stay slow
+
+# Fourth pass F-01/F-02: external-service outages (operational settings, NOT risk thresholds).
+# A broker or market-data outage puts a strategy in a recoverable DEGRADED state:
+# it keeps its liveness heartbeat fresh (chunked waits), retries with bounded,
+# jittered exponential backoff, logs the first failure in full and then a summary
+# every OUTAGE_LOG_REPEAT_SECONDS, and opens NO new entry until broker state has
+# been reconciled again after the outage. Internal faults are NOT handled this way.
+OUTAGE_BACKOFF_BASE_SECONDS = 60      # first retry after 30-60 s
+OUTAGE_BACKOFF_MAX_SECONDS = 300      # never more than 5 min between attempts
+OUTAGE_PROLONGED_SECONDS = 300        # a failure lasting this long is reported as an outage, not a blip
+OUTAGE_LOG_REPEAT_SECONDS = 600       # repeated identical failures are summarised this often
+OUTAGE_ALERT_AFTER_SECONDS = 900      # alert once per episode after this long, and again on recovery
+INTERNAL_FAULT_BACKOFF_MAX_SECONDS = 600  # an internal fault retries at most this slowly (no liveness refresh)
+
+# Fourth pass F-04: every external request has a connect and a read timeout. The
+# Alpaca SDK (alpaca-trade-api 3.0.0) sets NONE, so a stalled connection could
+# block a strategy thread forever; core/broker_client.py installs these.
+BROKER_CONNECT_TIMEOUT_SECONDS = 10
+BROKER_READ_TIMEOUT_SECONDS = 30
+MARKET_DATA_CONNECT_TIMEOUT_SECONDS = 10
+MARKET_DATA_READ_TIMEOUT_SECONDS = 30
+AUX_HTTP_TIMEOUT_SECONDS = 10         # RSS sentiment, FRED VIX and other optional sources
+
+# Fourth pass F-05: shared request pacing per provider AND credential, across
+# every strategy thread in the process. Polygon's limit depends on the
+# subscription: 5/min is the free-tier figure this repository was built against
+# (see the 20 s per-ticker spacing). VERIFY it for the key in use and override
+# with the environment variable; nothing here is a verified subscription limit.
+def _positive_rate(name, default):
+    """A positive finite requests-per-minute from the environment; the default when unset or invalid."""
+    raw = os.getenv(name)
+    try:
+        val = float(raw) if raw not in (None, "") else default
+    except ValueError:
+        val = default
+    return val if val == val and 0 < val < float("inf") else default
+
+
+POLYGON_REQUESTS_PER_MINUTE = _positive_rate("SINGHQUANT_POLYGON_REQUESTS_PER_MINUTE", 5)
+ALPACA_REQUESTS_PER_MINUTE = _positive_rate("SINGHQUANT_ALPACA_REQUESTS_PER_MINUTE", 150)
+RATE_LIMIT_COOLDOWN_SECONDS = 60      # shared pause after a 429 without a usable Retry-After
+RATE_LIMIT_COOLDOWN_MAX_SECONDS = 300  # cap for Retry-After and for repeated-429 escalation
+
+# Fourth pass F-07: an order whose outcome cannot be established keeps blocking its
+# symbol and keeps its budget reservation (it is never released by age alone);
+# it is alerted after this long, and again every MODEL_ALERT_REPEAT_SECONDS.
+UNRESOLVED_ORDER_ALERT_SECONDS = 3600
+
+# Fourth pass F-12: a retrained model is only published when every configured
+# ticker returned at least this many usable training rows (after features and
+# labels). Otherwise the previous verified model stays in place.
+MIN_TRAINING_ROWS_PER_TICKER = 200

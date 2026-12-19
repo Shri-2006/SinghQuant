@@ -275,8 +275,16 @@ def _insert_event(conn, strategy, symbol, event_type, qty_delta, cash_delta, pri
                   float(qty_after), reason, broker_order_id, extra))
 
 
+class FillAlreadyApplied(Exception):
+    """
+    Raised by apply_fill(expected_filled_qty=...) when the order row no longer
+    holds the filled quantity the caller read: another reconciliation (thread,
+    process, restart) booked this fill first. Nothing was written.
+    """
+
+
 def apply_fill(strategy, symbol, side, filled_qty, fill_price, db_path=None, order_update=None,
-               broker_order_id=None, reason=None):
+               broker_order_id=None, reason=None, expected_filled_qty=None):
     """
     Applies a BROKER fill to the strategy ledger and its cash budget.
     side: "buy" | "sell". filled_qty is a share/coin quantity (never dollars).
@@ -290,17 +298,35 @@ def apply_fill(strategy, symbol, side, filled_qty, fill_price, db_path=None, ord
     order_update: optional (order_row_id, status, total_filled_qty, filled_avg_price)
     written in the SAME transaction, so a crash can never leave a fill applied
     to the ledger but not recorded on the order (or vice versa): second-pass S-05.
+
+    expected_filled_qty (fourth pass F-11): with order_update, the filled
+    quantity the caller read from the order row before computing this fill.
+    The ledger is changed only if the row still holds it (compare-and-set in
+    one BEGIN IMMEDIATE transaction); otherwise FillAlreadyApplied is raised
+    and nothing is written. Two reconciliations of the same broker response can
+    therefore never book the same shares twice.
+
+    Non-finite quantities or prices raise ValueError: NaN compares false with
+    everything, so `NaN <= 0` used to let it straight into the ledger.
     """
     filled_qty = float(filled_qty)
     fill_price = float(fill_price)
+    if not (math.isfinite(filled_qty) and math.isfinite(fill_price)):
+        raise ValueError(f"{strategy} {symbol}: non-finite fill {filled_qty!r} @ {fill_price!r} refused")
     if filled_qty <= 0 or fill_price <= 0:
         return 0.0
     ensure_strategy_state(strategy, db_path)
     realized = 0.0
     now = utc_now_iso()
     with db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         if order_update is not None:
             oid, ostatus, ofq, ofp = order_update
+            if expected_filled_qty is not None:
+                cur_row = conn.execute('SELECT filled_qty FROM orders WHERE id = ?', (oid,)).fetchone()
+                current = float(cur_row[0] or 0.0) if cur_row else None
+                if current is None or abs(current - float(expected_filled_qty)) > 1e-9 * max(1.0, abs(current)):
+                    raise FillAlreadyApplied(f"order {oid}: filled_qty is {current}, expected {expected_filled_qty}")
             conn.execute('''UPDATE orders SET status = ?, filled_qty = ?, filled_avg_price = COALESCE(?, filled_avg_price),
                             updated_at = ? WHERE id = ?''', (ostatus, float(ofq), ofp, now, oid))
         row = conn.execute('SELECT qty, avg_entry_price, opened_at FROM positions WHERE strategy = ? AND symbol = ?',
@@ -527,8 +553,11 @@ def set_signal_state(strategy, symbol, last_bar, last_action, db_path=None):
 # "submitting", "unresolved" and "awaiting_fill_price", second-pass S-01) is
 # reconciled every cycle, keeps blocking duplicate orders for the symbol and
 # keeps reserving budget.
+# "unresolved_stale" is no longer written (fourth pass F-07) but stays terminal
+# for rows an older version wrote. "released_manual" is written only by
+# tools/reconcile_order.py after a human checked the order at the broker.
 TERMINAL_ORDER_STATUSES = ("filled", "canceled", "cancelled", "expired", "rejected", "replaced",
-                           "unknown_at_broker", "reconcile_error", "unresolved_stale")
+                           "unknown_at_broker", "reconcile_error", "unresolved_stale", "released_manual")
 
 
 def is_open_status(status):
@@ -622,7 +651,8 @@ def update_order(order_row_id, status, filled_qty=None, filled_avg_price=None, b
 def open_orders(strategy, symbol=None, db_path=None):
     """Orders this strategy submitted that are not yet in a terminal state."""
     placeholders = ",".join("?" for _ in TERMINAL_ORDER_STATUSES)
-    cols = 'id, symbol, side, requested_qty, broker_order_id, status, filled_qty, client_order_id, submitted_at'
+    cols = ('id, symbol, side, requested_qty, broker_order_id, status, filled_qty, client_order_id, submitted_at, '
+            'filled_avg_price, signal_price')
     open_clause = f'LOWER(status) NOT IN ({placeholders})'
     with db_connection(db_path) as conn:
         if symbol is None:
@@ -632,7 +662,8 @@ def open_orders(strategy, symbol=None, db_path=None):
             rows = conn.execute(f'SELECT {cols} FROM orders WHERE strategy = ? AND symbol = ? AND {open_clause}',
                                 (strategy, symbol, *TERMINAL_ORDER_STATUSES)).fetchall()
     return [{"id": r[0], "symbol": r[1], "side": r[2], "requested_qty": r[3], "broker_order_id": r[4],
-             "status": r[5], "filled_qty": r[6], "client_order_id": r[7], "submitted_at": r[8]} for r in rows]
+             "status": r[5], "filled_qty": r[6], "client_order_id": r[7], "submitted_at": r[8],
+             "filled_avg_price": r[9], "signal_price": r[10]} for r in rows]
 
 
 def record_equity_snapshot(strategy, equity, cash_budget, positions_value, peak_equity, drawdown, risk_level, db_path=None):

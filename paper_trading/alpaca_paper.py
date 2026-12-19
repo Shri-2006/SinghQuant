@@ -7,8 +7,12 @@ the SINGHQUANT_ALLOW_LIVE_TRADING environment variable. The audit found
 risky2 silently pointed at the live URL.
 """
 import alpaca_trade_api as tradeapi
+import requests
 from core.config import (ALPACA_PAPER_URL, ALPACA_LIVE_URL, PAPER_MODE, ALLOW_LIVE_TRADING,
-                         ALPACA_KEYS_PER_STRATEGY, LIVE_TRADING_OPT_IN_VALUE)
+                         ALPACA_KEYS_PER_STRATEGY, LIVE_TRADING_OPT_IN_VALUE,
+                         BROKER_CONNECT_TIMEOUT_SECONDS, BROKER_READ_TIMEOUT_SECONDS,
+                         ALPACA_REQUESTS_PER_MINUTE)
+from core.ratelimit import shared_limiter, parse_retry_after, ShutdownRequested
 
 
 class LiveTradingBlocked(RuntimeError):
@@ -31,16 +35,81 @@ def resolve_base_url(strategy):
     return ALPACA_LIVE_URL
 
 
-def get_api(strategy):
+class GuardedSession(requests.Session):
+    """
+    requests.Session used inside the Alpaca client (fourth pass F-04, F-05).
+
+    alpaca-trade-api 3.0.0 passes NO timeout to requests, so a stalled TCP
+    connection (half-open after a network change, a hung proxy) blocks the
+    strategy thread for ever and the watchdog eventually kills a process that
+    was merely waiting. Every request now gets (connect, read) timeouts unless
+    the caller passed its own.
+
+    Each request also takes a slot from the limiter shared by every client
+    using the same Alpaca key, and a 429 pauses all of them (Retry-After
+    honoured). A wait abandoned because the process is stopping raises
+    ShutdownRequested instead of sending the request.
+    """
+
+    def __init__(self, limiter=None, stop_event=None,
+                 timeout=(BROKER_CONNECT_TIMEOUT_SECONDS, BROKER_READ_TIMEOUT_SECONDS)):
+        super().__init__()
+        self.limiter = limiter
+        self.stop_event = stop_event
+        self.default_timeout = timeout
+
+    def request(self, method, url, *args, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = self.default_timeout
+        if self.limiter is not None and not self.limiter.acquire(self.stop_event):
+            raise ShutdownRequested(f"{method} {url} not sent: shutdown requested during rate-limit wait")
+        resp = super().request(method, url, *args, **kwargs)
+        if self.limiter is not None:
+            if resp.status_code == 429:
+                self.limiter.penalize(parse_retry_after(resp.headers.get("Retry-After")))
+            elif resp.status_code < 400:
+                self.limiter.success()
+        return resp
+
+
+def harden_client(api, credential, stop_event=None, limiter=None):
+    """
+    Installs GuardedSession on an Alpaca REST client and disables the SDK's
+    own blocking retry loop (fixed 3 s sleeps on 429/504, deaf to shutdown,
+    and a retried POST /orders on 504). Retrying is the engine's job: it backs
+    off with jitter, stays responsive to SIGTERM, and treats an ambiguous order
+    submission as unresolved instead of silently sending it again.
+    Fails loudly if the SDK's internals changed, rather than running without
+    timeouts.
+    """
+    if not isinstance(getattr(api, "_session", None), requests.Session) or not hasattr(api, "_retry"):
+        raise RuntimeError("alpaca-trade-api internals changed (_session/_retry missing): "
+                           "refusing to run without request timeouts; re-check paper_trading/alpaca_paper.py")
+    if limiter is None:
+        limiter = shared_limiter("alpaca", credential, ALPACA_REQUESTS_PER_MINUTE)
+    session = GuardedSession(limiter=limiter, stop_event=stop_event)
+    old = api._session
+    api._session = session
+    try:
+        old.close()
+    except Exception:
+        pass
+    api._retry = 0
+    return api
+
+
+def get_api(strategy, stop_event=None):
     """
     returns the authenticated alpaca api for the strategy. Paper URL unless the
-    live opt-in described above is present.
+    live opt-in described above is present. Requests carry timeouts and share
+    the per-key rate limiter (see GuardedSession); `stop_event` makes rate-limit
+    waits end promptly on shutdown.
     """
     url = resolve_base_url(strategy)
     key, secret = ALPACA_KEYS_PER_STRATEGY.get(strategy, (None, None))
     if not key or not secret:
         raise RuntimeError("ALPACA_API_KEY / ALPACA_SECRET_KEY are not set (check your .env)")
-    return tradeapi.REST(key, secret, url)
+    return harden_client(tradeapi.REST(key, secret, url), key, stop_event=stop_event)
 
 
 def is_market_open(strategy):

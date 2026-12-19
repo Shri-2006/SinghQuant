@@ -150,16 +150,25 @@ def test_s04_order_unknown_at_broker_stops_blocking_the_symbol(db_path):
     assert submit_and_track(api, "stable", "SPY", "buy", 0.4, 500.0, "x", db_path=db_path, **FAST).status == "filled"
 
 
-def test_s04_unreachable_broker_blocks_until_the_order_is_stale(db_path):
+def test_s04_unreachable_broker_keeps_blocking_however_old_the_order(db_path):
+    # Originally asserted that an order unverifiable for 48 h was released as
+    # "unresolved_stale". Fourth pass F-07 reversed that policy: age alone is
+    # never proof that an order did not fill (the 48 h could be one long outage),
+    # so the order keeps blocking, is reported stale for alerting, and only a
+    # human releases it (tools/reconcile_order.py).
     api = FakeAlpaca(prices={"SPY": 500.0}, fill_mode="pending")
     first = submit_and_track(api, "stable", "SPY", "buy", 0.4, 500.0, "x", db_path=db_path,
                              sleep_fn=lambda s: None, clock_fn=fast_clock())
     api.fail_get_order = FakeAPIError("503 service unavailable", 503)
     assert has_open_order(api, "stable", "SPY", db_path)          # conservative while the broker is down
-    with db_connection(db_path) as conn:                            # age the order past the limit
+    with db_connection(db_path) as conn:                            # age the order far past the old limit
         conn.execute("UPDATE orders SET submitted_at = '2020-01-01T00:00:00' WHERE broker_order_id = ?", (first.order_id,))
-    assert not has_open_order(api, "stable", "SPY", db_path)
-    assert get_trades_full("stable", db_path)[-1]["status"] == "unresolved_stale"
+    assert has_open_order(api, "stable", "SPY", db_path)
+    report = {}
+    still = reconcile_open_orders(api, "stable", db_path, report=report)
+    assert [o["id"] for o in still] == report["unverified"] and len(still) == 1
+    assert [o["id"] for o in report["stale"]] == report["unverified"]
+    assert all(t["status"] != "unresolved_stale" for t in get_trades_full("stable", db_path))
 
 
 # S-05 ----------------------------------------------------------------------

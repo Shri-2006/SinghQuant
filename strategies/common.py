@@ -17,8 +17,10 @@ time-in-force). Everything else is common and covered by tests/test_engine.py.
 """
 import math
 import os
+import random
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable, Optional
@@ -30,11 +32,15 @@ from core.config import (CAPITAL, MAX_POSITION_SIZE, MIN_HOLD_SECONDS, ONE_ACTIO
                          KILL_SWITCH_CONFIRMATIONS, STRATEGY_ASSETS, MIN_TOPUP_FRACTION,
                          MARK_MAX_STEP_CHANGE, STALE_BAR_MAX_DAYS, MARK_CROSSCHECK_TOLERANCE,
                          SUSPECT_ALERT_AFTER_CYCLES, SUSPECT_ALERT_REPEAT_CYCLES, MODEL_ALERT_REPEAT_SECONDS,
-                         PAUSED_HEARTBEAT_SECONDS)
+                         PAUSED_HEARTBEAT_SECONDS, OUTAGE_BACKOFF_BASE_SECONDS, OUTAGE_BACKOFF_MAX_SECONDS,
+                         OUTAGE_PROLONGED_SECONDS, OUTAGE_LOG_REPEAT_SECONDS, OUTAGE_ALERT_AFTER_SECONDS,
+                         INTERNAL_FAULT_BACKOFF_MAX_SECONDS, UNRESOLVED_ORDER_ALERT_SECONDS)
 from core.execution import (submit_and_track, close_strategy_position, close_all_strategy_positions,
                             reconcile_open_orders, to_broker_symbol, BrokerQuote, broker_quote,
                             record_discrepancy)
-from core.logger import log_trade, log_heartbeat
+from core.logger import log_trade, log_heartbeat, log_fault_status
+from core.resilience import (ServiceHealth, LogThrottle, classify_exception, backoff_delay, short_error,
+                             STORAGE_BUSY)
 from metrics.risk_manager import (atr_as_fraction, risk_level_from_drawdown, get_position_size,
                                   check_stop_loss, validate_equity, portfolio_atr_fraction)
 
@@ -95,6 +101,10 @@ class StrategyContext:
     # Phase 2 I-4: set by run.py on SIGTERM. Sleeps wake up, the cycle stops
     # between tickers (never in the middle of an order) and run_forever returns.
     stop_event: Optional[threading.Event] = None
+    # Fourth pass F-09: () -> bool. False when the Discord heartbeat is not configured,
+    # so a cycle does not spend a broker request (get_account) on a notification
+    # that would be dropped. Optional services never gate trading or recovery.
+    notify_enabled: Callable[[], bool] = lambda: True
 
 
 def utcnow():
@@ -383,13 +393,16 @@ def fire_kill_switch(ctx, api, risk, marks):
     """Closes ONLY this strategy's positions and halts this strategy."""
     s = ctx.name
     print(f"[{s}] KILL SWITCH FIRED - drawdown {risk.drawdown:.2%} from peak ${risk.peak:.2f}")
+    # Fourth pass F-10: the halt is persisted BEFORE the liquidation is attempted. If the
+    # process dies or the broker drops mid-liquidation, the strategy is already halted
+    # and every later cycle (including after a restart) retries the follow-up liquidation.
+    portfolio.set_halted(s, True, f"kill switch at {utcnow().isoformat()} drawdown {risk.drawdown:.2%}", ctx.db_path)
     results = close_all_strategy_positions(api, s, marks, reason=f"KILL_SWITCH drawdown {risk.drawdown:.2%}",
                                            time_in_force=ctx.time_in_force, risk_state="critical", db_path=ctx.db_path,
                                            **ctx.exec_kw)
     log_trade(s, "ALL", "KILL_SWITCH", 0, 0, pnl=None,
               reason=f"Drawdown {risk.drawdown:.2%} from peak ${risk.peak:.2f}; closed {len(results)} own positions",
               risk_state="critical", db_path=ctx.db_path)
-    portfolio.set_halted(s, True, f"kill switch at {utcnow().isoformat()} drawdown {risk.drawdown:.2%}", ctx.db_path)
     ctx.alert(bot_name=s, alert_type="KILL SWITCH",
               message=f"Kill switch triggered - {s} positions closed. Bot halted.", portfolio_value=risk.equity)
     return results
@@ -445,6 +458,37 @@ def _last_float(df, col):
     return v if math.isfinite(v) else None
 
 
+def _protective_exit_without_data(ctx, api, ticker, risk, exec_kw):
+    """
+    No market-data frame for `ticker` this cycle (fourth pass F-08). A HELD
+    position is still protected when the broker supplied a validated quote
+    (evaluate_risk accepted it as the mark): the stop loss on our entry price
+    and a confirmed kill switch run on that quote. Nothing else does: no
+    entry, no discretionary exit and no model decision without the bar.
+    Returns "no-data" (the pre-existing outcome) unless an exit was sent.
+    """
+    s = ctx.name
+    owned_qty, avg_entry, _ = portfolio.get_position(s, ticker, ctx.db_path)
+    if owned_qty <= 0:
+        return "no-data"
+    mark = (getattr(risk, "accepted_marks", None) or {}).get(ticker)
+    if ticker in getattr(risk, "suspect_symbols", ()) or not mark or not (mark > 0):
+        return "no-data"
+    if owned_qty - portfolio.get_discrepancy_qty(s, ticker, ctx.db_path) <= 1e-9:
+        return "no-data"
+    stop = check_stop_loss(s, avg_entry, mark)
+    if not (stop or risk.kill_now):
+        return "no-data"
+    reason = "Stop loss" if stop else "Portfolio risk critical"
+    res = close_strategy_position(api, s, ticker, mark,
+                                  reason=f"{reason} (emergency exit on broker quote; market data unavailable)",
+                                  risk_state=risk.level, time_in_force=ctx.time_in_force, db_path=ctx.db_path,
+                                  **{**ctx.exec_kw, **exec_kw})
+    portfolio.set_signal_state(s, ticker, None, "SELL", ctx.db_path)
+    print(f"[{s}] {reason}: closed {ticker} on broker quote {mark:.4f} -> {res.status}")
+    return "emergency-exit"
+
+
 def trade_ticker(ctx, api, ticker, df, risk, multiplier=1.0, vix=None, allow_entries=True, now=None, **exec_kw):
     """
     Full lifecycle for one ticker. Returns a short string describing the outcome.
@@ -452,8 +496,7 @@ def trade_ticker(ctx, api, ticker, df, risk, multiplier=1.0, vix=None, allow_ent
     """
     s = ctx.name
     if df is None or len(df) == 0:
-        print(f"[{s}] No data for {ticker}, skipping")
-        return "no-data"
+        return _protective_exit_without_data(ctx, api, ticker, risk, exec_kw)
 
     price = _last_float(df, "close")
     if price is None or price <= 0:
@@ -761,16 +804,65 @@ def _stopping(ctx):
     return ctx.stop_event is not None and ctx.stop_event.is_set()
 
 
+# ---------------------------------------------------------------------------
+# External-service health, reconciliation freshness and degraded operation
+# (fourth pass F-01 / F-02 / F-06)
+# ---------------------------------------------------------------------------
+
+def _health(ctx, service):
+    """The ServiceHealth tracker for `service` ("broker", "market_data", ...) in this strategy thread."""
+    trackers = ctx.runtime.setdefault("health", {})
+    if service not in trackers:
+        # Time is read through utcnow() at call time so simulations can drive it.
+        trackers[service] = ServiceHealth(ctx.name, service, clock=lambda: utcnow().timestamp(), wall=lambda: utcnow(),
+                                          prolonged_after=OUTAGE_PROLONGED_SECONDS,
+                                          log_repeat=OUTAGE_LOG_REPEAT_SECONDS)
+    return trackers[service]
+
+
+def _throttle(ctx):
+    if "log_throttle" not in ctx.runtime:
+        ctx.runtime["log_throttle"] = LogThrottle(OUTAGE_LOG_REPEAT_SECONDS, clock=lambda: utcnow().timestamp())
+    return ctx.runtime["log_throttle"]
+
+
+def _invalidate_reconciliation(ctx, why):
+    """
+    Broker state can no longer be trusted (outage, failed lookups, a fault):
+    NEW entries stay blocked until a later cycle reconciles open orders AND
+    compares every held position with the broker again (F-06). Startup
+    reconciliation used to be a one-time, permanent authorisation.
+    """
+    if ctx.runtime.get("broker_reconciled"):
+        print(f"[{ctx.name}] new entries suspended until broker state is reconciled again ({why})")
+    ctx.runtime["broker_reconciled"] = False
+    ctx.runtime["reconcile_pending_reason"] = why
+
+
+def _mark_reconciled(ctx):
+    if not ctx.runtime.get("broker_reconciled"):
+        what = "post-outage" if ctx.runtime.get("ever_reconciled") else "startup"
+        print(f"[{ctx.name}] {what} reconciliation complete; entries may resume")
+    ctx.runtime["broker_reconciled"] = True
+    ctx.runtime["ever_reconciled"] = True
+    ctx.runtime.pop("reconcile_pending_reason", None)
+
+
 def _entry_gates(ctx):
     """
-    Process-level reasons NEW entries are blocked (Phase 2 I-4). Exits, stops
-    and the kill switch are never gated by these.
-      * startup reconciliation has not completed since this process started;
+    Process-level reasons NEW entries are blocked (Phase 2 I-4, fourth pass
+    F-06). Exits, stops and the kill switch are never gated by these.
+      * broker state has not been reconciled since this process started, or
+        since the last broker outage / failed reconciliation;
       * persistent SAFE MODE after a crash loop (survives restarts).
     """
     reasons = []
-    if not ctx.runtime.get("startup_reconciled"):
-        reasons.append("startup reconciliation pending")
+    if not ctx.runtime.get("broker_reconciled"):
+        if ctx.runtime.get("ever_reconciled"):
+            why = ctx.runtime.get("reconcile_pending_reason") or "broker state unverified"
+            reasons.append(f"broker reconciliation pending (since: {why})")
+        else:
+            reasons.append("startup reconciliation pending")
     try:
         safe = lifecycle.get_safe_mode(ctx.db_path)
     except Exception as e:                      # unknown state must not allow entries
@@ -805,30 +897,121 @@ def _readiness(model_ok, model_reason, risk=None, trading_state=None, extra_reas
     return (not blocking), ("; ".join(reasons) if reasons else None)
 
 
+def _outage_alert(ctx, health):
+    """One alert per outage episode once it has lasted OUTAGE_ALERT_AFTER_SECONDS (alerting only)."""
+    key = f"outage_alerted:{health.service}"
+    if health.failing and health.outage_seconds() >= OUTAGE_ALERT_AFTER_SECONDS and not ctx.runtime.get(key):
+        ctx.runtime[key] = True
+        consequence = ("Existing positions CANNOT be managed (no exits are possible) until it returns."
+                       if health.service == "broker" else
+                       "Stops and the kill switch keep running on broker quotes where available.")
+        _safe_alert(ctx, f"{health.service.upper()} OUTAGE",
+                    f"{ctx.name}: {health.describe()}. New entries are blocked and retried automatically with "
+                    f"backoff; the process stays up and recovers by itself. {consequence}", None)
+
+
+def _outage_recovered(ctx, health, duration):
+    if ctx.runtime.pop(f"outage_alerted:{health.service}", False):
+        _safe_alert(ctx, f"{health.service.upper()} RECOVERED",
+                    f"{ctx.name}: {health.service} reachable again after {int(duration // 60)} min. Entries resume "
+                    "only after broker state has been reconciled.", None)
+
+
+def _alert_unresolved_orders(ctx, stale):
+    """F-07: an order whose outcome is still unknown is alerted (it keeps blocking; it is never auto-released)."""
+    now = utcnow()
+    for o in stale:
+        key = f"unresolved_alert:{o['id']}"
+        last = ctx.runtime.get(key)
+        if last is not None and (now - last).total_seconds() < MODEL_ALERT_REPEAT_SECONDS:
+            continue
+        ctx.runtime[key] = now
+        _safe_alert(ctx, "ORDER OUTCOME UNKNOWN",
+                    f"{ctx.name} {o['side']} {o['requested_qty']} {o['symbol']} (order row {o['id']}, client id "
+                    f"{o.get('client_order_id')}) has had no verifiable broker state since {o.get('submitted_at')}. "
+                    "It keeps blocking new orders for the symbol and keeps its budget reservation, and new entries "
+                    "stay blocked, until the broker answers. If the broker never received it, release it with "
+                    "`python -m tools.reconcile_order`.", None)
+
+
+def _progress_heartbeat(ctx, status="RUNNING"):
+    """
+    Intermediate liveness heartbeat inside a cycle. Suppressed while the
+    strategy is FAULTING (its previous cycle ended in an internal error), so
+    a persistent programming fault cannot keep itself looking alive (F-02).
+    """
+    if not ctx.runtime.get("fault_streak"):
+        log_heartbeat(ctx.name, status, ctx.db_path)
+
+
 def run_cycle(ctx, api, sleep_fn=time.sleep, now=None):
     """
     One full cycle for a strategy. Returns a dict summarising what happened so
     tests (and the caller) can inspect it. Never raises for per-ticker errors.
+
+    Fourth pass: a broker outage ends the cycle early with summary["outage"]
+    set, a DEGRADED heartbeat and entries blocked; run_forever then backs off.
+    A market-data outage does not: the cycle continues on broker quotes so
+    stop losses and the kill switch still protect held positions.
     """
     s = ctx.name
     summary = {"strategy": s, "tickers": {}, "paused": 0, "killed": False, "halted": False}
     portfolio.ensure_strategy_state(s, ctx.db_path)
-    orders_reconciled = True
-    try:
-        reconcile_open_orders(api, s, ctx.db_path)
-    except Exception as e:  # reconciliation must never take the whole cycle down (second-pass S-04)
-        orders_reconciled = False
-        print(f"[{s}] order reconciliation failed: {e}")
     model_ok, model_reason = _check_models(ctx, now)
     summary["model_ok"], summary["model_reason"] = model_ok, model_reason
 
+    # 1. Broker reachability probe (F-01). Its answer is also the market clock.
+    broker = _health(ctx, "broker")
+    try:
+        clock = api.get_clock()
+    except Exception as e:
+        category = classify_exception(e)
+        if category is None:
+            raise                                    # not an outage: an internal fault (run_forever)
+        broker.failure(e, category)
+        _invalidate_reconciliation(ctx, f"broker {category} failure")
+        _outage_alert(ctx, broker)
+        ready, degraded = _readiness(model_ok, model_reason, extra_reasons=[broker.describe()])
+        summary.update(outage="broker", outage_category=category, ready=ready, degraded_reason=degraded)
+        log_heartbeat(s, "DEGRADED", ctx.db_path, ready=ready, degraded_reason=degraded)
+        return summary
+    recovered = broker.success()
+    if recovered is not None:
+        _outage_recovered(ctx, broker, recovered)
+
+    # 2. Open orders: fills that happened meanwhile are booked; any order whose
+    #    broker state cannot be established keeps entries blocked (F-06/F-07).
+    report = {}
+    orders_reconciled = True
+    try:
+        reconcile_open_orders(api, s, ctx.db_path, report=report)
+        orders_reconciled = not report.get("unverified")
+    except Exception as e:  # reconciliation must never take the whole cycle down (second-pass S-04)
+        orders_reconciled = False
+        report.setdefault("unverified", ["(reconciliation failed)"])
+        _throttle(ctx)(f"{s}:reconcile", f"[{s}] order reconciliation failed: {short_error(e)}")
+    if report.get("stale"):
+        _alert_unresolved_orders(ctx, report["stale"])
+
     if ctx.uses_market_hours:
         from paper_trading.alpaca_paper import sleep_seconds_until_open
-        secs = sleep_seconds_until_open(api.get_clock())
+        secs = sleep_seconds_until_open(clock)
         if secs > 0:
+            if orders_reconciled and not ctx.runtime.get("broker_reconciled"):
+                # The broker answered after an outage (or at startup) while the market
+                # is closed: compare positions now, so the gate and the reported state
+                # are current instead of "pending" until the next open (F-06).
+                try:
+                    quotes = refresh_discrepancies(ctx, api)
+                    if not any(q.status == "unknown" for q in quotes.values()):
+                        _mark_reconciled(ctx)
+                except Exception as e:
+                    _throttle(ctx)(f"{s}:discrepancy", f"[{s}] discrepancy check failed: {short_error(e)}")
+            elif not orders_reconciled:
+                _invalidate_reconciliation(ctx, f"broker state unknown for order(s) {report.get('unverified')}")
             halted = portfolio.get_strategy_state(s, ctx.db_path)["halted"]
-            ready, degraded = _readiness(model_ok, model_reason,
-                                         extra_reasons=["halted by kill switch"] if halted else ())
+            extra = (["halted by kill switch"] if halted else []) + _entry_gates(ctx)
+            ready, degraded = _readiness(model_ok, model_reason, extra_reasons=extra)
             log_heartbeat(s, "PAUSED", ctx.db_path, ready=ready, degraded_reason=degraded)
             summary["paused"] = secs
             summary["ready"], summary["degraded_reason"] = ready, degraded
@@ -844,7 +1027,8 @@ def run_cycle(ctx, api, sleep_fn=time.sleep, now=None):
     # marks. The per-ticker sleep lives HERE: Polygon's free tier allows about
     # five requests a minute, and the first-pass code fetched all frames back to
     # back (second-pass S-02, a regression against the original 20 s spacing).
-    frames = {}
+    market = _health(ctx, "market_data")
+    frames, external_failures, first_failure = {}, [], None
     for i, ticker in enumerate(symbols):
         if _stopping(ctx):
             print(f"[{s}] shutdown requested during data fetch; no trading this cycle")
@@ -853,11 +1037,27 @@ def run_cycle(ctx, api, sleep_fn=time.sleep, now=None):
         try:
             frames[ticker] = ctx.fetch_frame(ticker)
         except Exception as e:
-            print(f"[{s}] data error for {ticker}: {e}")
             frames[ticker] = None
-        log_heartbeat(s, "RUNNING", ctx.db_path)
+            category = classify_exception(e)
+            if category is None:
+                print(f"[{s}] data error for {ticker}: {short_error(e)}")
+            else:
+                external_failures.append(ticker)
+                first_failure = first_failure or (e, category)
+        _progress_heartbeat(ctx)
         if ctx.per_ticker_sleep and i < len(symbols) - 1:
             sleep_fn(ctx.per_ticker_sleep)
+    if symbols and len(external_failures) == len(symbols):
+        market.failure(*first_failure)                       # nothing came back: market data is down
+        _outage_alert(ctx, market)
+    else:
+        recovered = market.success()
+        if recovered is not None:
+            _outage_recovered(ctx, market, recovered)
+        if external_failures:
+            _throttle(ctx)(f"{s}:partial-data", f"[{s}] market data unavailable for {external_failures} "
+                                                f"({first_failure[1]}: {short_error(first_failure[0])})")
+    summary["market_data_failures"] = external_failures
     marks = {t: _last_float(df, "close") for t, df in frames.items() if df is not None and len(df)}
     marks = {t: p for t, p in marks.items() if p and p > 0}
     atr_fracs = {t: atr_as_fraction(_last_float(df, "atr"), marks.get(t))
@@ -866,21 +1066,28 @@ def run_cycle(ctx, api, sleep_fn=time.sleep, now=None):
 
     # One broker lookup per held symbol: flags or clears discrepancies and
     # provides the independent quotes used to validate marks (R-1).
+    unknown = []
     try:
         broker_quotes = refresh_discrepancies(ctx, api)
         unknown = sorted(t for t, q in broker_quotes.items() if q.status == "unknown")
         positions_checked = not unknown
-        if unknown and not ctx.runtime.get("startup_reconciled"):
-            print(f"[{s}] startup reconciliation incomplete: broker state unknown for {unknown}")
     except Exception as e:
-        print(f"[{s}] discrepancy check failed: {e}")
+        _throttle(ctx)(f"{s}:discrepancy", f"[{s}] discrepancy check failed: {short_error(e)}")
         broker_quotes = {}
         positions_checked = False
-    # Phase 2 I-4: after a (re)start, no NEW entry until open orders have been
-    # reconciled and every held position compared with the broker in one cycle.
-    if orders_reconciled and positions_checked and not ctx.runtime.get("startup_reconciled"):
-        ctx.runtime["startup_reconciled"] = True
-        print(f"[{s}] startup reconciliation complete; entries may resume")
+    # Phase 2 I-4 / fourth pass F-06: no NEW entry unless, IN THIS CYCLE, every open
+    # order's broker state was established and every held position was compared
+    # with the broker. Any failure re-arms the gate, so a later outage blocks
+    # entries again until the broker has been reconciled after it.
+    if orders_reconciled and positions_checked:
+        _mark_reconciled(ctx)
+    else:
+        why = []
+        if not orders_reconciled:
+            why.append(f"broker state unknown for order(s) {report.get('unverified')}")
+        if not positions_checked:
+            why.append(f"broker position unknown for {unknown or 'held symbols'}")
+        _invalidate_reconciliation(ctx, "; ".join(why))
 
     def verify_mark(symbol):
         q = broker_quotes.get(symbol)
@@ -892,8 +1099,9 @@ def run_cycle(ctx, api, sleep_fn=time.sleep, now=None):
     _alert_new_discrepancies(ctx, risk.equity)
     _alert_suspect_state(ctx, risk)
     _alert_negative_budget(ctx, risk.equity)
+    service_reasons = [market.describe()] if market.failing else []
     if risk.halted:
-        ready, degraded = _readiness(model_ok, model_reason, risk)
+        ready, degraded = _readiness(model_ok, model_reason, risk, extra_reasons=service_reasons)
         summary["ready"], summary["degraded_reason"] = ready, degraded
         log_heartbeat(s, "HALTED", ctx.db_path, ready=ready, degraded_reason=degraded)
         summary["halted"] = True
@@ -933,21 +1141,22 @@ def run_cycle(ctx, api, sleep_fn=time.sleep, now=None):
         except Exception as e:
             print(f"[{s}] Error trading {ticker}: {e}")
             summary["tickers"][ticker] = f"error: {e}"
-        log_heartbeat(s, "RUNNING", ctx.db_path)
+        _progress_heartbeat(ctx)
 
     _alert_new_discrepancies(ctx, risk.equity)     # flags raised by sells during this cycle
-    ready, degraded = _readiness(model_ok, model_reason, risk, state, gate_reasons)
+    ready, degraded = _readiness(model_ok, model_reason, risk, state, gate_reasons + service_reasons)
     summary["ready"], summary["degraded_reason"] = ready, degraded
-    log_heartbeat(s, "SUSPECT" if risk.level == "suspect" else "RUNNING", ctx.db_path,
-                  ready=ready, degraded_reason=degraded)
+    status = "SUSPECT" if risk.level == "suspect" else ("DEGRADED" if market.failing else "RUNNING")
+    log_heartbeat(s, status, ctx.db_path, ready=ready, degraded_reason=degraded)
     return summary
 
 
-def _paused_wait(ctx, secs, sleep_fn):
+def _chunked_wait(ctx, secs, sleep_fn, status):
     """
-    A market-closed sleep (up to 48 h) in chunks of PAUSED_HEARTBEAT_SECONDS,
-    writing a PAUSED heartbeat each time, so liveness never goes stale while
-    the bot is healthy and a stop request is honoured promptly (Phase 2 I-4).
+    Waits `secs` in chunks of at most PAUSED_HEARTBEAT_SECONDS, refreshing the
+    liveness heartbeat (status only; readiness and reasons are kept) after each
+    chunk, so a healthy thread that is deliberately waiting never looks hung,
+    and a stop request is honoured within one chunk (Phase 2 I-4, F-01).
     """
     remaining = float(secs)
     while remaining > 0 and not _stopping(ctx):
@@ -955,7 +1164,20 @@ def _paused_wait(ctx, secs, sleep_fn):
         sleep_fn(chunk)
         remaining -= chunk
         if not _stopping(ctx):
-            log_heartbeat(ctx.name, "PAUSED", ctx.db_path)
+            try:
+                log_heartbeat(ctx.name, status, ctx.db_path)
+            except Exception as e:      # storage trouble: the watchdog will see it go stale
+                _throttle(ctx)(f"{ctx.name}:hb", f"[{ctx.name}] heartbeat write failed: {short_error(e)}")
+
+
+def _paused_wait(ctx, secs, sleep_fn):
+    """A market-closed sleep (up to 48 h), chunked with PAUSED heartbeats (Phase 2 I-4)."""
+    _chunked_wait(ctx, secs, sleep_fn, "PAUSED")
+
+
+def _degraded_wait(ctx, secs, sleep_fn):
+    """A retry backoff while a dependency is down, chunked with DEGRADED heartbeats (F-01)."""
+    _chunked_wait(ctx, secs, sleep_fn, "DEGRADED")
 
 
 def run_forever(ctx, api=None, sleep_fn=None, max_cycles=None, stop_event=None):
@@ -966,6 +1188,16 @@ def run_forever(ctx, api=None, sleep_fn=None, max_cycles=None, stop_event=None):
     market-closed sleeps keep the heartbeat fresh, and startup reconciles open
     orders BEFORE adopting any broker position (a fill booked while the
     process was down must not be adopted and then booked again).
+
+    Fourth pass F-01/F-02, three kinds of failed cycle:
+      * external outage (broker unreachable, or an external error that
+        escaped the guarded calls): DEGRADED, entries blocked, retried with
+        bounded jittered backoff, liveness kept fresh -> never a watchdog exit;
+      * internal fault (anything not recognisably external): logged with a
+        traceback once, status FAULT, retried with backoff, but liveness is NOT
+        refreshed until a cycle completes again -> the watchdog still detects a
+        persistent fault; a genuinely hung thread writes nothing at all;
+      * stop requested: every wait wakes at once and the loop returns.
     """
     from paper_trading.alpaca_paper import get_api
     s = ctx.name
@@ -975,22 +1207,33 @@ def run_forever(ctx, api=None, sleep_fn=None, max_cycles=None, stop_event=None):
         ctx.stop_event = threading.Event()
     stop = ctx.stop_event
     sleep_fn = sleep_fn or (lambda secs: stop.wait(secs))
-    api = api or get_api(s)
+    rng = ctx.runtime.get("rng") or random.random
+    api = api or get_api(s, stop_event=stop)
     print(f"{s} bot started (paper endpoint check: {getattr(api, '_base_url', 'n/a')})")
     portfolio.ensure_strategy_state(s, ctx.db_path)
     try:
         reconcile_open_orders(api, s, ctx.db_path)
     except Exception as e:
-        print(f"[{s}] startup order reconciliation failed: {e}")
+        print(f"[{s}] startup order reconciliation failed: {short_error(e)}")
     adopt_unowned_broker_positions(ctx, api)
     last_trade_time = utcnow()
     cycles = 0
+    outage_streak = 0
     while (max_cycles is None or cycles < max_cycles) and not stop.is_set():
         cycles += 1
         try:
             summary = run_cycle(ctx, api, sleep_fn)
+            if ctx.runtime.get("fault_streak"):
+                print(f"[{s}] cycle completed again after {ctx.runtime['fault_streak']} failed cycle(s)")
+                ctx.runtime["fault_streak"] = 0
             if summary.get("stopped") or stop.is_set():
                 break
+            if summary.get("outage"):
+                outage_streak += 1
+                _degraded_wait(ctx, backoff_delay(outage_streak, OUTAGE_BACKOFF_BASE_SECONDS,
+                                                  OUTAGE_BACKOFF_MAX_SECONDS, rng), sleep_fn)
+                continue
+            outage_streak = 0
             if summary["paused"]:
                 secs = summary["paused"]
                 print(f"[{s}] Market is closed - sleeping for {secs // 3600}h {(secs % 3600) // 60}m")
@@ -1002,22 +1245,66 @@ def run_forever(ctx, api=None, sleep_fn=None, max_cycles=None, stop_event=None):
                 continue
             if any(str(v).startswith(("buy", "sell", "momentum", "emergency")) for v in summary["tickers"].values()):
                 last_trade_time = utcnow()
-            print(f"[{s}] Cycle completed at {utcnow()} - sleeping {ctx.cycle_sleep:.0f}s")
+            market = _health(ctx, "market_data")
+            delay = ctx.cycle_sleep
+            if market.failing:
+                # Market data down, broker up: keep protecting positions, but do not
+                # hammer the data provider; back off up to OUTAGE_BACKOFF_MAX_SECONDS.
+                delay = max(delay, backoff_delay(market.failures, OUTAGE_BACKOFF_BASE_SECONDS,
+                                                 OUTAGE_BACKOFF_MAX_SECONDS, rng))
+            print(f"[{s}] Cycle completed at {utcnow()} - sleeping {delay:.0f}s")
             _safe_notify(ctx, api, s, str(last_trade_time), "Cycle complete.")
-            sleep_fn(ctx.cycle_sleep)
+            if market.failing:
+                _degraded_wait(ctx, delay, sleep_fn)
+            else:
+                sleep_fn(delay)
         except KeyboardInterrupt:
             print(f"{s} bot manually stopped")
             break
         except Exception as e:
-            print(f"[{s}] Unexpected error: {e} - restarting in 60 seconds")
-            sleep_fn(60)
+            if stop.is_set():
+                break
+            category = classify_exception(e)
+            if category is not None:
+                # An external failure outside the guarded broker/data calls (e.g. the
+                # database locked by a backup past its 30 s busy timeout): degrade, back off.
+                outage_streak += 1
+                health = _health(ctx, "storage" if category == STORAGE_BUSY else "external service")
+                health.failure(e, category)
+                _invalidate_reconciliation(ctx, f"{health.service} {category} failure")
+                try:
+                    log_heartbeat(s, "DEGRADED", ctx.db_path, ready=False, degraded_reason=health.describe())
+                except Exception:
+                    pass                    # storage unavailable: liveness goes stale, as it should
+                _degraded_wait(ctx, backoff_delay(outage_streak, OUTAGE_BACKOFF_BASE_SECONDS,
+                                                  OUTAGE_BACKOFF_MAX_SECONDS, rng), sleep_fn)
+                continue
+            streak = ctx.runtime["fault_streak"] = ctx.runtime.get("fault_streak", 0) + 1
+            delay = backoff_delay(streak, OUTAGE_BACKOFF_BASE_SECONDS, INTERNAL_FAULT_BACKOFF_MAX_SECONDS, rng)
+            msg = short_error(e)
+            key = f"{s}:fault:{type(e).__name__}:{str(e)[:80]}"
+            seen = ctx.runtime.setdefault("fault_tracebacks", set())
+            if key not in seen:
+                seen.add(key)
+                print(f"[{s}] INTERNAL FAULT in cycle (not an external outage): {msg}\n{traceback.format_exc()}")
+            _throttle(ctx)(key, f"[{s}] Unexpected error: {msg} - cycle failed {streak} time(s) in a row; retrying "
+                                f"in {delay:.0f}s. Liveness is NOT refreshed while this persists (watchdog).")
+            _invalidate_reconciliation(ctx, "internal fault")
+            try:
+                log_fault_status(s, f"internal fault, {streak} failed cycle(s) in a row: {msg}", ctx.db_path)
+            except Exception:
+                pass
+            sleep_fn(delay)
     if stop.is_set():
         log_heartbeat(s, "STOPPED", ctx.db_path, ready=False, degraded_reason="process shutting down")
         print(f"[{s}] stopped cleanly")
 
 
 def _safe_notify(ctx, api, s, last_trade_time, extra):
+    """Optional Discord heartbeat. Skipped entirely (no broker request) when not configured (F-09)."""
     try:
+        if not ctx.notify_enabled():
+            return
         account = api.get_account()
         ctx.notify(bot_name=s, is_alive=True, portfolio_value=float(account.portfolio_value),
                    last_trade_time=last_trade_time, last_sync_time=str(utcnow()), extra_info=extra)

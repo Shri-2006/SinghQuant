@@ -50,8 +50,20 @@ TERMINAL_STATUSES = set(portfolio.TERMINAL_ORDER_STATUSES)
 # right after an ambiguous submission a lookup can miss an order in flight.
 UNKNOWN_ORDER_GRACE_MINUTES = 10
 MIN_SELL_NOTIONAL = 1.0          # Alpaca will not accept a fractional order below $1
-UNRESOLVED_ORDER_MAX_AGE_HOURS = 48   # an order we cannot refresh for this long stops blocking
+# Fourth pass F-07: there is no longer an age after which an order we cannot
+# refresh stops blocking. The old 48 h release ("unresolved_stale") freed the
+# symbol AND the order's budget reservation purely because lookups kept failing
+# (a long outage), so a fill the broker made meanwhile could be forgotten and
+# its cash committed twice. Such an order is alerted (UNRESOLVED_ORDER_ALERT_SECONDS)
+# and released only by a human (tools/reconcile_order.py). Existing database
+# rows already marked "unresolved_stale" stay terminal.
+UNRESOLVED_ORDER_ALERT_SECONDS = 3600
 ALPACA_POSITION_NOT_FOUND_CODE = 40410000
+ALPACA_NOT_FOUND_CODE = 40410000          # Alpaca uses the same code for "order not found"
+# Local open statuses meaning "the broker's answer for this order is not known".
+# While any order is in one of them the strategy opens no new entries (F-06).
+UNVERIFIED_LOCAL_STATUSES = ("submitting", "unresolved")
+INCONSISTENT_FILL = "inconsistent_fill"   # local open status: broker fill data contradicts itself (F-11)
 
 
 def to_broker_symbol(symbol):
@@ -85,11 +97,32 @@ def _attr(obj, name, default=None):
     return default if v is None else v
 
 
+def _finite_or_none(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _order_fill_state(order):
+    """
+    (status, cumulative filled qty, cumulative average fill price) from a
+    broker order. Fourth pass F-11: values are validated, never trusted:
+      * filled qty that is not a finite number >= 0 -> None ("unreadable":
+        nothing may be booked from this response);
+      * a price that is not a finite number > 0 -> None ("no price yet").
+    float("nan") used to pass `if not fp` (NaN is truthy) and reach the ledger.
+    """
     status = str(_attr(order, "status", "unknown")).lower()
-    fq = _attr(order, "filled_qty", 0) or 0
-    fp = _attr(order, "filled_avg_price", None)
-    return status, float(fq), (float(fp) if fp not in (None, "") else None)
+    raw_q = _attr(order, "filled_qty", 0)
+    fq = 0.0 if raw_q in (None, "") else _finite_or_none(raw_q)
+    if fq is not None and fq < 0:
+        fq = None
+    fp = _finite_or_none(_attr(order, "filled_avg_price", None))
+    if fp is not None and fp <= 0:
+        fp = None
+    return status, fq, fp
 
 
 def _exc_status_code(exc):
@@ -131,9 +164,19 @@ def _is_definitive_rejection(exc):
 
 
 def _is_not_found(exc):
-    """Order lookups: 404 / not-found text."""
+    """
+    AUTHORITATIVE "the broker has no such order" only (fourth pass F-07).
+    Alpaca answers an unknown order with HTTP 404 and JSON code 40410000
+    "order not found". A bare 404 (proxy, captive portal, wrong route: the
+    text "404 Client Error: Not Found for url") used to count, which closed a
+    possibly-filled order as unknown_at_broker. Now only Alpaca's code or an
+    explicit "order not found" / "order does not exist" message counts;
+    everything else is unknown state and the order stays open.
+    """
+    if _exc_alpaca_code(exc) == ALPACA_NOT_FOUND_CODE:
+        return True
     text = str(exc).lower()
-    return _exc_status_code(exc) == 404 or "not found" in text or "does not exist" in text
+    return "order not found" in text or "order does not exist" in text
 
 
 def _is_position_not_found(exc):
@@ -250,23 +293,65 @@ def _fetch_broker_order(api, o):
     return None, LookupError("no broker id and no client id")
 
 
+def _incremental_fill_price(already, prev_avg, cum_qty, cum_avg):
+    """
+    Price of the NEW quantity in a cumulative broker fill report (F-11).
+    Brokers report the CUMULATIVE filled quantity and the average price of
+    everything filled so far. The ledger already booked `already` at
+    `prev_avg`, so the new (cum_qty - already) shares cost
+        cum_qty * cum_avg - already * prev_avg.
+    Booking the delta at the cumulative average (the old code) misstated the
+    cost: 2 @ 100 then 3 @ 110 (cumulative 5 @ 106) booked 518 instead of 530.
+    Returns None when the reports contradict each other (non-positive or
+    non-finite implied price): nothing is booked from such data.
+    """
+    delta = cum_qty - already
+    if delta <= 0:
+        return None
+    if already <= 1e-12 or prev_avg is None or not (prev_avg > 0):
+        return cum_avg
+    price = (cum_qty * cum_avg - already * prev_avg) / delta
+    return price if math.isfinite(price) and price > 0 else None
+
+
 def _apply_order_state(strategy, o, border, db_path):
-    """Applies any unapplied fill from `border` to the ledger + order row atomically."""
+    """
+    Applies any unapplied fill from `border` to the ledger + order row atomically.
+    Idempotent: the same broker response applied twice (a duplicate
+    reconciliation, a second process) books nothing the second time, because
+    the ledger update is conditional on the order row still holding the
+    filled quantity this call read (portfolio.apply_fill expected_filled_qty).
+    """
     status, fq, fp = _order_fill_state(border)
-    already = float(o["filled_qty"] or 0.0)
+    broker_id = str(_attr(border, "id", "") or "") or o.get("broker_order_id")
+    if fq is None:
+        print(f"[execution] {strategy} order {o['id']}: broker reported an unreadable filled quantity "
+              f"({_attr(border, 'filled_qty', None)!r}); nothing booked, order kept open")
+        return o.get("status") or "unresolved", float(o.get("filled_qty") or 0.0), None
+    already = float(o.get("filled_qty") or 0.0)
+    prev_avg = _finite_or_none(o.get("filled_avg_price"))
     delta = fq - already
-    broker_id = str(_attr(border, "id", "")) or o.get("broker_order_id")
-    if delta > 1e-12:
+    tol = 1e-9 * max(1.0, fq)
+    if delta > tol:
         if not fp:
             # Filled quantity without a price cannot be booked. Keep the order in an
             # OPEN local state ("awaiting_fill_price") so the next reconcile retries;
             # writing the broker's terminal status here would lose the fill forever.
             portfolio.update_order(o["id"], "awaiting_fill_price", broker_order_id=broker_id, db_path=db_path)
             return "awaiting_fill_price", already, fp
+        price = _incremental_fill_price(already, prev_avg, fq, fp)
+        if price is None:
+            print(f"[execution] {strategy} order {o['id']} {o['symbol']}: cumulative fill {fq} @ {fp} contradicts "
+                  f"the {already} @ {prev_avg} already booked; nothing booked, order kept open")
+            portfolio.update_order(o["id"], INCONSISTENT_FILL, broker_order_id=broker_id, db_path=db_path)
+            return INCONSISTENT_FILL, already, fp
         try:
-            portfolio.apply_fill(strategy, o["symbol"], o["side"], delta, fp, db_path=db_path,
+            portfolio.apply_fill(strategy, o["symbol"], o["side"], delta, price, db_path=db_path,
                                  order_update=(o["id"], status, fq, fp), broker_order_id=broker_id,
-                                 reason="reconciled broker fill")
+                                 reason="reconciled broker fill", expected_filled_qty=already)
+        except portfolio.FillAlreadyApplied:
+            print(f"[execution] {strategy} order {o['id']}: fill already booked by another reconciliation; skipped")
+            return status, fq, fp
         except ValueError as e:
             # A sell fill larger than the ledger: never let one bad order break every
             # future cycle. Record it, mark the order terminal, and continue.
@@ -276,6 +361,17 @@ def _apply_order_state(strategy, o, border, db_path):
             portfolio.update_order(o["id"], "reconcile_error", filled_qty=fq, filled_avg_price=fp,
                                    broker_order_id=broker_id, db_path=db_path)
             return "reconcile_error", fq, fp
+    elif delta < -tol:
+        # The broker now reports LESS than was already booked: an out-of-order or
+        # stale response. Never un-book a fill from it. A non-terminal report is
+        # ignored (a newer one will come); a terminal one contradicts the ledger and
+        # keeps the order open for a human instead of closing it on bad data.
+        if status in TERMINAL_STATUSES:
+            print(f"[execution] {strategy} order {o['id']} {o['symbol']}: broker reports {status} with {fq} filled "
+                  f"but {already} is booked; order kept open as {INCONSISTENT_FILL}")
+            portfolio.update_order(o["id"], INCONSISTENT_FILL, broker_order_id=broker_id, db_path=db_path)
+            return INCONSISTENT_FILL, already, prev_avg
+        return o.get("status") or status, already, prev_avg
     else:
         portfolio.update_order(o["id"], status, filled_avg_price=fp, broker_order_id=broker_id, db_path=db_path)
     if broker_id and not o.get("broker_order_id"):
@@ -283,14 +379,22 @@ def _apply_order_state(strategy, o, border, db_path):
     return status, fq, fp
 
 
-def reconcile_open_orders(api, strategy, db_path=None):
+def reconcile_open_orders(api, strategy, db_path=None, report=None):
     """
     Refreshes every locally-open order from the broker and applies any fill
     quantity not yet applied to the ledger. Called at startup (fills that
     happened while the process was down) and before each new order.
-    Returns the list of orders that are still open. Never raises.
+    Returns the list of orders that are still open. Never raises for broker errors.
+
+    `report` (optional dict) receives, for the entry gate (fourth pass F-06):
+      * "unverified": ids of open orders whose broker state could not be
+        established this time (lookup failed, never acknowledged yet, still
+        "submitting"). While any exist the strategy opens no new entry;
+      * "stale": those orders unverified for longer than
+        UNRESOLVED_ORDER_ALERT_SECONDS (alerted; NEVER released by age).
     """
     still_open = []
+    unverified, stale = [], []
     for o in portfolio.open_orders(strategy, db_path=db_path):
         border, err = _fetch_broker_order(api, o)
         if border is None:
@@ -298,27 +402,37 @@ def reconcile_open_orders(api, strategy, db_path=None):
                 if not o.get("broker_order_id") and _age_hours(o.get("submitted_at")) * 60 < UNKNOWN_ORDER_GRACE_MINUTES:
                     # Never acknowledged and only just submitted: a miss is not yet proof (R-4).
                     still_open.append({**o, "status": "unresolved"})
+                    unverified.append(o["id"])
                     portfolio.update_order(o["id"], "unresolved", db_path=db_path)
                     print(f"[execution] {strategy} order {o['id']} not found yet; keeping it open (grace period)")
                     continue
-                # The broker has no record of it (e.g. paper account reset): it cannot fill.
+                # The broker AUTHORITATIVELY has no record of it (e.g. paper account reset): it cannot fill.
                 print(f"[execution] {strategy} order {o['id']} unknown at broker; closing it locally")
                 portfolio.update_order(o["id"], "unknown_at_broker", db_path=db_path)
-                continue
-            if _age_hours(o.get("submitted_at")) > UNRESOLVED_ORDER_MAX_AGE_HOURS:
-                print(f"[execution] {strategy} order {o['id']} unresolved for >{UNRESOLVED_ORDER_MAX_AGE_HOURS}h; "
-                      f"marking unresolved so it no longer blocks {o['symbol']} (check the broker manually)")
-                portfolio.update_order(o["id"], "unresolved_stale", db_path=db_path)
                 log_trade(strategy, o["symbol"], "RECONCILE", 0, o["requested_qty"], pnl=None,
-                          status="unresolved_stale", reason=f"order could not be refreshed: {err}", db_path=db_path)
+                          status="unknown_at_broker", reason=f"broker has no record of order: {err}", db_path=db_path)
                 continue
             still_open.append({**o, "status": "unresolved"})
-            portfolio.update_order(o["id"], "unresolved", db_path=db_path)
-            print(f"[execution] {strategy} could not refresh order {o['id']}: {err}")
+            unverified.append(o["id"])
+            if _age_hours(o.get("submitted_at")) * 3600 >= UNRESOLVED_ORDER_ALERT_SECONDS:
+                stale.append(o)
+            if o.get("status") != "unresolved":
+                portfolio.update_order(o["id"], "unresolved", db_path=db_path)
+                print(f"[execution] {strategy} could not refresh order {o['id']}: {err}")
             continue
         status, fq, fp = _apply_order_state(strategy, o, border, db_path)
         if status not in TERMINAL_STATUSES:
             still_open.append({**o, "status": status, "filled_qty": fq})
+            # Broker answered, but its numbers cannot be booked (no price yet,
+            # unreadable or self-contradictory): the cash effect is unknown, so the
+            # entry gate treats the order as unverified too.
+            if status in (INCONSISTENT_FILL, "awaiting_fill_price") or _order_fill_state(border)[1] is None:
+                unverified.append(o["id"])
+                if _age_hours(o.get("submitted_at")) * 3600 >= UNRESOLVED_ORDER_ALERT_SECONDS:
+                    stale.append(o)
+    if report is not None:
+        report["unverified"] = unverified
+        report["stale"] = stale
     return still_open
 
 
@@ -482,11 +596,22 @@ def submit_and_track(api, strategy, symbol, side, qty, signal_price, reason,
     status, filled_qty, filled_avg_price = _order_fill_state(order)
     realized = None
     booked_qty = 0.0
-    if filled_qty > 0 and filled_avg_price:
-        realized = portfolio.apply_fill(strategy, symbol, side, filled_qty, filled_avg_price, db_path=db_path,
-                                        order_update=(row_id, status, filled_qty, filled_avg_price),
-                                        broker_order_id=order_id, reason=reason)
-        booked_qty = filled_qty
+    if filled_qty is None:
+        # Unreadable broker numbers (F-11): book nothing; the open order is reconciled later.
+        print(f"[execution] {strategy} {side} {symbol}: broker returned an unreadable filled quantity; "
+              "kept open for reconciliation")
+        filled_qty = 0.0
+        status = status if status not in TERMINAL_STATUSES else "unresolved"
+        portfolio.update_order(row_id, status, db_path=db_path)
+    elif filled_qty > 0 and filled_avg_price:
+        try:
+            realized = portfolio.apply_fill(strategy, symbol, side, filled_qty, filled_avg_price, db_path=db_path,
+                                            order_update=(row_id, status, filled_qty, filled_avg_price),
+                                            broker_order_id=order_id, reason=reason, expected_filled_qty=0.0)
+            booked_qty = filled_qty
+        except portfolio.FillAlreadyApplied:
+            print(f"[execution] {strategy} {side} {symbol}: fill already booked by a concurrent reconciliation")
+            realized = None
         if side == "buy":
             realized = None
     else:

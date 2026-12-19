@@ -3,8 +3,10 @@ Process lifecycle state that must survive restarts (Phase 2 I-4).
 
 process_runs records every start and how it ended. A run that never
 recorded an end (SIGKILL, OOM, power loss, a crash) is closed as
-"unclean" by the next start. Unclean exits are counted over
-CRASH_LOOP_WINDOW_SECONDS:
+"unclean" by the next start. Unclean exits that ENDED within
+CRASH_LOOP_WINDOW_SECONDS are counted (fourth pass F-03: counting by start
+time ignored a run that started hours earlier and then failed, and the
+one-hour window could never hold three 30-minute hang detections):
 
   * SAFE_MODE_AFTER_UNCLEAN_EXITS or more -> persistent SAFE MODE: every
     strategy keeps managing existing positions (stops, momentum exits,
@@ -47,8 +49,8 @@ def record_start(db_path=None, window_seconds=CRASH_LOOP_WINDOW_SECONDS):
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("UPDATE process_runs SET ended_at = ?, end_reason = ? WHERE ended_at IS NULL",
                      (now, UNCLEAN_UNRECORDED))
-        unclean = conn.execute("SELECT COUNT(*) FROM process_runs WHERE end_reason != ? AND started_at >= ?",
-                               (CLEAN, _window_start(window_seconds))).fetchone()[0]
+        unclean = conn.execute("SELECT COUNT(*) FROM process_runs WHERE ended_at IS NOT NULL AND end_reason != ? "
+                               "AND ended_at >= ?", (CLEAN, _window_start(window_seconds))).fetchone()[0]
         cur = conn.execute("INSERT INTO process_runs (started_at, pid, hostname) VALUES (?,?,?)",
                            (now, os.getpid(), socket.gethostname()))
         return cur.lastrowid, int(unclean)
@@ -64,7 +66,7 @@ def unclean_exits(db_path=None, window_seconds=CRASH_LOOP_WINDOW_SECONDS, readon
     """Unclean exits recorded in the window (the current, still-open run is not counted)."""
     with db_connection(db_path, readonly=readonly) as conn:
         return int(conn.execute("SELECT COUNT(*) FROM process_runs WHERE ended_at IS NOT NULL AND end_reason != ? "
-                                "AND started_at >= ?", (CLEAN, _window_start(window_seconds))).fetchone()[0])
+                                "AND ended_at >= ?", (CLEAN, _window_start(window_seconds))).fetchone()[0])
 
 
 def recent_runs(limit=10, db_path=None, readonly=None):

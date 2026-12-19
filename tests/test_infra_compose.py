@@ -36,6 +36,26 @@ def test_every_service_shares_the_same_database_directory(compose):
     assert paths == {"/app/database/trades.db"}
 
 
+def test_no_service_publishes_a_port_beyond_host_loopback(compose):
+    """Policy P-9: Docker's own iptables rules bypass ufw, so only the binding keeps a port private."""
+    for name, svc in compose["services"].items():
+        for mapping in svc.get("ports", []):
+            text = str(mapping)
+            assert text.startswith("127.0.0.1:") and text.count(":") == 2, f"{name}: {text} is not loopback-only"
+
+
+def test_dashboard_still_listens_inside_the_container_and_is_health_checked_there(compose):
+    """Docker forwards to the container's interface: Streamlit must keep listening on 0.0.0.0 in it."""
+    dash = compose["services"]["dashboard"]
+    cmd = dash["command"]
+    assert cmd[cmd.index("--server.address") + 1] == "0.0.0.0"
+    assert cmd[cmd.index("--server.port") + 1] == "8501"
+    assert [p.split(":")[-1] for p in dash["ports"]] == ["8501"]
+    from tools.healthcheck import dashboard_ok
+    import inspect
+    assert inspect.signature(dashboard_ok).parameters["url"].default == "http://127.0.0.1:8501/_stcore/health"
+
+
 def test_one_shot_migration_runs_first_and_does_not_restart(compose):
     mig = compose["services"]["migrate"]
     assert mig["command"] == ["python", "-m", "tools.db_maintenance", "migrate"]

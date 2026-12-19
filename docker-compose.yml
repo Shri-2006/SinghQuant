@@ -59,8 +59,13 @@ services:
       SINGHQUANT_DB_READONLY: "1"          # never migrates or writes
     volumes:
       - ./database:/app/database                       # read-write mount: SQLite readers still need the -shm file
+    # Policy P-9: published on the host's LOOPBACK interface only. Reach it through
+    # an SSH tunnel or Tailscale (docs/REMOTE_ACCESS.md); never open 8501 in a
+    # firewall, cloud security list or NSG. Inside the container Streamlit keeps
+    # listening on 0.0.0.0: Docker forwards to the container's own interface, and
+    # the in-container healthcheck uses 127.0.0.1.
     ports:
-      - "8501:8501"                        # host:container
+      - "127.0.0.1:8501:8501"              # host-loopback:host-port:container-port
     depends_on:
       migrate:
         condition: service_completed_successfully

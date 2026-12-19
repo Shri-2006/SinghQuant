@@ -130,6 +130,7 @@ to `.env` for this first start only.
 
 ```bash
 docker compose up -d          # migrate runs first; bots and dashboard start only if it succeeds
+docker compose port dashboard 8501    # must print 127.0.0.1:8501 (policy P-9)
 docker compose ps             # migrate: Exited (0); trading_bots/dashboard: Up, then (healthy) after start_period
 docker compose logs -f trading_bots   # look for "startup reconciliation complete" and "[models] ... loaded and verified"
 ```
@@ -142,6 +143,10 @@ docker compose exec trading_bots python -m tools.reconcile_position       # ledg
 docker compose exec trading_bots python -m tools.safe_mode status
 ls -la database/                                                              # trades.db, trades.db-wal, trades.db-shm together
 ```
+
+Open the dashboard through an SSH tunnel or Tailscale
+([REMOTE_ACCESS.md](REMOTE_ACCESS.md)). It is published on the host's loopback
+interface only; never open port 8501 in a firewall, router or cloud security rule.
 
 Compare positions and orders with the notes from step 0. If you used adopt,
 remove the flag from `.env` and run `docker compose up -d trading_bots`.

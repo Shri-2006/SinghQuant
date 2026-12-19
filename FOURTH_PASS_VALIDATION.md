@@ -666,15 +666,31 @@ docker run --rm --network none -v "$PWD/database/backups:/b" singhquant:local py
 
 **6. Start and verify:**
 
-> **Do not run this step yet (independent review, policy P-9).** `docker
-> compose up -d` starts the trading services, and the repository's compose
-> file publishes the dashboard as `8501:8501`, on all interfaces. That conflicts
-> with the Acer's loopback-only dashboard and SSH tunnel: keep the local binding.
-> Wait for the owner's decision on P-9. Never start a second writer on the same
-> account or database.
+> **Gated: run this step only when BOTH conditions hold.**
+>
+> 1. **Owner approval.** The owner has explicitly approved starting the
+>    trading services on this host, after reviewing the branch.
+> 2. **Physical-host validation.** Steps 1 to 5 passed on this host:
+>    - the backup is taken and verified;
+>    - the image is built;
+>    - the full suite passes inside the image without network;
+>    - the smoke test and the three outage simulations pass inside the image;
+>    - the database check passes.
+>
+> `docker compose up -d` starts the trading services: it is not a test.
+> Never start a second writer on the same Alpaca account or database: stop
+> any other host's `trading_bots` first.
+>
+> Policy P-9 is implemented. The compose file publishes the dashboard on the
+> host's loopback interface only (`127.0.0.1:8501:8501`); reach it with the
+> SSH tunnel or Tailscale steps in `docs/REMOTE_ACCESS.md`. Keep the Acer's
+> existing loopback binding and SSH tunnel. After starting, confirm the
+> binding with the first two commands below before anything else.
 
 ```bash
 docker compose up -d
+docker compose port dashboard 8501          # must print 127.0.0.1:8501
+ss -ltn | grep ':8501 '                     # only 127.0.0.1:8501; stop everything if 0.0.0.0 or [::] appears
 docker compose ps
 docker compose logs --since 10m trading_bots | grep -E "startup reconciliation complete|loaded and verified|UNAVAILABLE|INTERNAL FAULT|Traceback"
 docker compose exec trading_bots python -m tools.healthcheck report

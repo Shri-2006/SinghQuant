@@ -60,10 +60,13 @@ MIN_SELL_NOTIONAL = 1.0          # Alpaca will not accept a fractional order bel
 UNRESOLVED_ORDER_ALERT_SECONDS = 3600
 ALPACA_POSITION_NOT_FOUND_CODE = 40410000
 ALPACA_NOT_FOUND_CODE = 40410000          # Alpaca uses the same code for "order not found"
-# Local open statuses meaning "the broker's answer for this order is not known".
-# While any order is in one of them the strategy opens no new entries (F-06).
-UNVERIFIED_LOCAL_STATUSES = ("submitting", "unresolved")
 INCONSISTENT_FILL = "inconsistent_fill"   # local open status: broker fill data contradicts itself (F-11)
+# Local open statuses meaning "this order's broker outcome, or its cash effect,
+# is not established". They are persisted on the order row, so they survive a
+# restart. While any order of a strategy is in one of them, that strategy opens
+# no new entry, on any symbol (policy P-1, F-06; independent review R1).
+# Exits are never blocked by this.
+UNVERIFIED_LOCAL_STATUSES = ("submitting", "unresolved", "awaiting_fill_price", INCONSISTENT_FILL)
 
 
 def to_broker_symbol(symbol):
@@ -440,6 +443,16 @@ def has_open_order(api, strategy, symbol, db_path=None):
     return any(o["symbol"] == symbol for o in reconcile_open_orders(api, strategy, db_path=db_path))
 
 
+def unverified_orders(strategy, db_path=None):
+    """
+    Open orders of `strategy` whose broker outcome is not established, read
+    from the order rows (so the answer survives a restart). Used to stop new
+    entries the moment an order's outcome becomes unknown (review R1).
+    """
+    return [o for o in portfolio.open_orders(strategy, db_path=db_path)
+            if str(o.get("status") or "").lower() in UNVERIFIED_LOCAL_STATUSES]
+
+
 def record_discrepancy(strategy, symbol, missing_qty, mark, reason, risk_state=None, owned_qty=None,
                        account_qty=None, others=None, db_path=None):
     """
@@ -504,9 +517,22 @@ def submit_and_track(api, strategy, symbol, side, qty, signal_price, reason,
     elif side != "buy":
         return OrderResult(strategy, symbol, side, qty, "refused", message=f"unknown side {side}")
 
-    if has_open_order(api, strategy, symbol, db_path=db_path):
+    refresh = {}
+    still_open = reconcile_open_orders(api, strategy, db_path=db_path, report=refresh)
+    if any(o["symbol"] == symbol for o in still_open):
         return OrderResult(strategy, symbol, side, qty, "refused",
                            message=f"{strategy} already has an open {symbol} order; not submitting another")
+    if side == "buy":
+        # Review R1: an order whose outcome is unknown (lost acknowledgement, failed
+        # lookup, unbookable fill) may already have spent this strategy's cash or
+        # changed its exposure. No new entry, on ANY symbol, until it is reconciled.
+        # Exits are not affected.
+        pending = unverified_orders(strategy, db_path)
+        if refresh.get("unverified") or pending:
+            names = sorted({o["symbol"] for o in pending}) or refresh.get("unverified")
+            return OrderResult(strategy, symbol, side, qty, "refused",
+                               message=f"{strategy} has order(s) with an unknown broker outcome ({names}); "
+                                       "no new entry until they are reconciled")
 
     account_qty_before, authoritative = broker_position_qty(api, broker_symbol)
     if side == "sell":

@@ -37,7 +37,7 @@ from core.config import (CAPITAL, MAX_POSITION_SIZE, MIN_HOLD_SECONDS, ONE_ACTIO
                          INTERNAL_FAULT_BACKOFF_MAX_SECONDS, UNRESOLVED_ORDER_ALERT_SECONDS)
 from core.execution import (submit_and_track, close_strategy_position, close_all_strategy_positions,
                             reconcile_open_orders, to_broker_symbol, BrokerQuote, broker_quote,
-                            record_discrepancy)
+                            record_discrepancy, unverified_orders)
 from core.logger import log_trade, log_heartbeat, log_fault_status
 from core.resilience import (ServiceHealth, LogThrottle, classify_exception, backoff_delay, short_error,
                              STORAGE_BUSY)
@@ -1147,6 +1147,23 @@ def run_cycle(ctx, api, sleep_fn=time.sleep, now=None):
         except Exception as e:
             print(f"[{s}] Error trading {ticker}: {e}")
             summary["tickers"][ticker] = f"error: {e}"
+        if allow_entries:
+            # Review R1: the gate above was computed before any order of this cycle.
+            # An order sent for this ticker whose outcome is now unknown (lost
+            # acknowledgement, failed lookup, unbookable fill) closes it for every
+            # remaining ticker at once, and until a later cycle has reconciled orders
+            # AND positions again. The order rows carry the state across a restart.
+            try:
+                late = unverified_orders(s, ctx.db_path)
+            except Exception as e:              # unknown state must not allow entries
+                late = [{"symbol": f"(order state unreadable: {short_error(e)})"}]
+            if late:
+                why = f"order outcome unknown for {sorted({o['symbol'] for o in late})}"
+                allow_entries = False
+                gate_reasons = gate_reasons + [f"new entries stopped: {why}"]
+                summary["entry_gates"] = gate_reasons
+                _invalidate_reconciliation(ctx, why)
+                print(f"[{s}] {why}; no further entries this cycle")
         _progress_heartbeat(ctx)
 
     _alert_new_discrepancies(ctx, risk.equity)     # flags raised by sells during this cycle

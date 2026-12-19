@@ -3,7 +3,7 @@
 - **Branch:** `claude/cool-curie-rv9ccr`.
 - **Base:** `c99c4d0` on `acer-integration-fixes`, verified identical, with no
   extra commits.
-- **Findings:** recorded in detail (F-01 to F-17) in `ENGINEERING_AUDIT.md`
+- **Findings:** recorded in detail (F-01 to F-18) in `ENGINEERING_AUDIT.md`
   section 15.
 
 How evidence is labelled in this report:
@@ -56,7 +56,7 @@ survivable:**
 - An internal programming fault is still treated as a failure: status FAULT,
   and liveness is **not** refreshed, so the watchdog still catches it.
 
-The same review found and fixed further defects (17 findings in total). The
+The same review found and fixed further defects (18 findings in total). The
 main ones:
 
 - no request timeouts in either SDK;
@@ -73,9 +73,9 @@ main ones:
 | Suite | Result |
 |---|---|
 | Baseline at `c99c4d0` | 310 passed |
-| Final pinned suite (`requirements-py311-pinned.txt` without torch) | **418 passed, 0 skipped, 0 deselected** |
+| Final pinned suite (`requirements-py311-pinned.txt` without torch) | **438 passed, 0 skipped, 0 deselected** |
 | Pre-fix reproductions on `c99c4d0` | 12 of 16 outage tests fail; partial fills book $518.00 instead of $530.00 |
-| Variant image of the final commit (x86_64, no RL extras) | built; full suite in it with `--network none`: 408 passed, 1 failed and 1 collection error (both need gymnasium, an RL extra absent from this variant; 8 tests uncollected), 1 skipped (needs a git checkout) |
+| Variant image of commit `6e2a145` (x86_64, no RL extras) | built; full suite in it with `--network none`: 428 passed, 1 failed and 1 collection error (both need gymnasium, an RL extra absent from this variant; 8 tests uncollected), 1 skipped (needs a git checkout) |
 
 **Readiness:**
 
@@ -243,8 +243,11 @@ Commits on the branch (all pushed), in order:
    index.
 6. `617b956` Adversarial scenario tests, outage simulation CLI, steady
    DEGRADED status.
-7. `c91a2de` and later: documentation (this report, audit §15, deployment
-   notes, progress log).
+7. `c91a2de`, `8ef439b` and `aa3739c`: documentation (this report, audit §15,
+   deployment notes, progress log).
+8. `6e2a145` Treat non-JSON service replies and broken transfers as outages
+   (F-18, found in the second-pass self-review).
+9. The final commit: documentation for F-18 and the final test counts.
 
 New modules:
 
@@ -297,11 +300,11 @@ Behaviour changes, by area:
 | Run | Collected | Passed | Failed | Skipped | Deselected |
 |---|---|---|---|---|---|
 | Baseline `c99c4d0` | 310 | 310 | 0 | 0 | 0 |
-| Final | 418 | **418** | 0 | 0 | 0 |
+| Final (`6e2a145`) | 438 | **438** | 0 | 0 | 0 |
 
-Command: `python -m pytest tests/ -q -p no:cacheprovider`, about 86 s.
+Command: `python -m pytest tests/ -q -p no:cacheprovider`, about 81 s.
 
-New tests (108):
+New tests (128):
 
 | File | Tests | Covers |
 |---|---|---|
@@ -310,7 +313,7 @@ New tests (108):
 | `test_fourth_pass_ratelimit.py` | 28 | limiter, Retry-After, shutdown, SDK timeouts and 429s against a local server |
 | `test_fourth_pass_ops.py` | 25 | supervisor messages, release tool, Discord, SearXNG, sentiment, RSS, VIX, retraining, healthcheck, dashboard, setup.sh, env files |
 | `test_fourth_pass_dec18.py` | 3 | ledger replay, sizing, slippage overdraft |
-| `test_fourth_pass_scenarios.py` | 12 | kill switch vs outage, interrupted liquidation, restart between partial fills, post-outage discrepancy, two strategies sharing one account and key, optional services down, steady DEGRADED, simulation CLI |
+| `test_fourth_pass_scenarios.py` | 32 | kill switch vs outage, interrupted liquidation, restart between partial fills, post-outage discrepancy, two strategies sharing one account and key, optional services down, steady DEGRADED, simulation CLI; outage-versus-fault classification (20 parametrized cases) |
 
 Existing tests changed (the intent is kept and the reason is recorded in
 each test):
@@ -348,6 +351,8 @@ Slowest tests:
 - **Partial fills:** on `c99c4d0`, booked $518.00 at $103.60; correct is
   $530.00 at $106.00.
 - **F-17:** the steady-status test fails without its fix.
+- **F-18:** against the pre-fix `core/resilience.py`, exactly 3 of the 20
+  classification cases fail (truncated body, bad gzip, captive portal HTML).
 
 ### 6.3 Unpinned core install (`bash setup.sh` in a fresh pip-less uv venv)
 
@@ -355,7 +360,7 @@ Versions: pandas 3.1.2, numpy 2.4.6, scikit-learn 1.9.1, xgboost 3.2.0.
 
 | Collected | Passed | Failed | Collection errors |
 |---|---|---|---|
-| 406 (12 uncollectable) | 405 | 1 | 2 |
+| 426 (12 uncollectable) | 425 | 1 | 2 |
 
 - **The failure:** `test_engine.py::test_ppo_live_observation_...` needs
   gymnasium, an RL extra not in the core install. It is pre-existing.
@@ -376,8 +381,8 @@ are not errors. The pandas deprecation must be addressed before pandas 4
   2.3.3, scikit-learn 1.7.2, xgboost 3.2.0.
 - `docker run --rm --network none singhquant:fourth-pass-final python -m pytest
   tests/ -q -p no:cacheprovider --continue-on-collection-errors`, on the
-  image of the final commit: **408 passed, 1 failed, 1 skipped, 1 collection
-  error.** Nothing was ignored or deselected.
+  image of commit `6e2a145` (image id `sha256:7b9c2e1b4073…`, amd64):
+  **428 passed, 1 failed, 1 skipped, 1 collection error.** Nothing was ignored or deselected.
   - The failure is the gymnasium RL test above (no RL extras in this variant).
   - The collection error is `test_r1.py` (8 tests), which also needs
     gymnasium.
@@ -385,8 +390,10 @@ are not errors. The pandas deprecation must be addressed before pandas 4
     `.git` is excluded from the image.
 - `python -m tools.outage_simulation --scenario dec18` inside the image:
   `RESULT: PASS`.
-- An earlier build of the fourth commit gave 396 passed / 1 failed / 1
-  skipped, with `test_r1.py` ignored.
+- Earlier builds: the fourth commit gave 396 passed / 1 failed / 1 skipped,
+  with `test_r1.py` ignored; `8ef439b` gave 408 passed / 1 failed / 1
+  skipped / 1 collection error. The final documentation commit changes no
+  code or tests, so the `6e2a145` result applies to it.
 - `.env` and `.env.production` placed in the build context did **not**
   appear in `/app`.
 
@@ -633,7 +640,7 @@ docker compose build
 docker run --rm --network none singhquant:local python -m pytest tests/ -q -p no:cacheprovider
 ```
 
-Expected: `417 passed, 1 skipped`. The skip is `test_infra_compose.py`, "not
+Expected: `437 passed, 1 skipped`. The skip is `test_infra_compose.py`, "not
 a git checkout". Anything else is a finding: keep the output.
 
 **4. Smoke test and outage simulations inside the image, without network:**
@@ -925,7 +932,7 @@ Nothing in this pass ran on ARM64. Before moving to Oracle Ampere:
 2. Confirm that the CPU torch wheel for aarch64 resolves from
    download.pytorch.org.
 3. Inside the arm64 image, run each of these with `--network none`:
-   - `python -m pytest tests/ -q -p no:cacheprovider` (expect `417 passed, 1
+   - `python -m pytest tests/ -q -p no:cacheprovider` (expect `437 passed, 1
      skipped`);
    - `python -m tools.outage_simulation --scenario week`;
    - `python -m tools.outage_simulation --scenario dec18`.

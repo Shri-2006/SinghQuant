@@ -1342,6 +1342,37 @@ not confirmed against the raw logs, which stayed on the Acer host.
     without the fix;
   - the strengthened `test_database_locked_by_a_backup_degrades_and_recovers`.
 
+#### F-18 Low/Medium: non-JSON service replies and broken transfers were classified as internal faults
+
+- **Discovered by:** the second-pass self-review, by probing
+  `classify_exception` with the errors a degraded network actually produces.
+- **Status:** fixed.
+- **Root cause:** `classify_exception` did not recognise three external
+  failures:
+  - `requests.exceptions.JSONDecodeError`, raised when a captive portal,
+    proxy or provider error page returns HTML instead of JSON;
+  - `requests.exceptions.ContentDecodingError`, raised on a corrupted
+    compressed body;
+  - `http.client.IncompleteRead`, raised when a transfer is cut off.
+
+  All three fell through to `None` (internal fault).
+- **Consequences:** a real outage of this shape would have been reported as
+  FAULT and counted towards the fault streak, instead of being treated as an
+  outage with backoff and DEGRADED status. This is the same family of
+  mistake as F-02, in the other direction.
+- **Files:** `core/resilience.py`.
+- **Correction:**
+  - `ContentDecodingError` and `IncompleteRead` are classified as `network`.
+  - A JSON decode error raised by `requests` (the exception class carries
+    both `RequestException` and `JSONDecodeError` in its MRO) is classified
+    as `server_error`.
+  - A plain `json.JSONDecodeError` raised by project code stays an internal
+    fault, so genuine parsing bugs remain detectable.
+- **Tests:** `test_outage_and_fault_classification` (20 parametrized cases
+  in `tests/test_fourth_pass_scenarios.py`). Exactly three cases fail
+  against the pre-fix `resilience.py`: truncated body, bad gzip and captive
+  portal HTML.
+
 #### Test-harness safety (not a product defect)
 
 The first version of a dashboard test imported `streamlit_app_v2.py`. That
@@ -1365,9 +1396,9 @@ Since then, full-suite runs show no outbound attempts.
 | | Result |
 |---|---|
 | Baseline at `c99c4d0` | 310 passed, 0 skipped |
-| Final, pinned Python 3.11 venv (no torch) | **418 passed, 0 skipped, 0 deselected** (108 new tests in six files) |
-| Unpinned core install (`setup.sh` in a fresh uv venv; pandas 3.1.2, numpy 2.4.6) | all pass except the pre-existing RL test that needs gymnasium (see validation §6) |
-| Variant image of the final commit, x86_64, no RL, `--network none` | 408 passed, 1 failed and 1 collection error (both need gymnasium, not installed in this variant), 1 skipped (needs a git checkout) |
+| Final, pinned Python 3.11 venv (no torch) | **438 passed, 0 skipped, 0 deselected** (128 new tests in six files) |
+| Unpinned core install (`setup.sh` in a fresh uv venv; pandas 3.1.2, numpy 2.4.6) | 425 passed; 1 failed and 2 collection errors, all pre-existing and caused by missing optional packages (gymnasium, vectorbt) (see validation §6) |
+| Variant image of commit `6e2a145`, x86_64, no RL, `--network none` | 428 passed, 1 failed and 1 collection error (both need gymnasium, not installed in this variant), 1 skipped (needs a git checkout) |
 | Pre-fix reproductions | 12/16 outage tests fail on `c99c4d0`; partial-fill cost $518.00 vs $530.00 |
 
 ### 15.4 Rejected and unverified hypotheses

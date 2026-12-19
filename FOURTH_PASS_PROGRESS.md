@@ -135,28 +135,48 @@ Tests: 406 passed.
   1 failed and 1 collection error (both need gymnasium), 1 skipped (needs a
   git checkout). The dec18 simulation passes inside the image.
 
-Tests: **418 passed, 0 skipped, 0 deselected.**
+Tests: 418 passed, 0 skipped, 0 deselected.
+
+## Milestone 6: second-pass self-review
+
+- **F-18 (found by probing the classifier):** captive-portal HTML
+  (`requests` JSON decode error), corrupted compressed bodies and cut-off
+  transfers were classified as internal faults. They are now outages.
+  Commit `6e2a145`.
+- **Classification test:** `test_outage_and_fault_classification`, 20
+  parametrized cases in `tests/test_fourth_pass_scenarios.py` (now 32
+  tests). Exactly 3 fail against the pre-fix classifier.
+- **Final variant image of `6e2a145` (x86_64, no RL), `--network none`:**
+  428 passed, 1 failed and 1 collection error (both need gymnasium),
+  1 skipped (needs a git checkout). The dec18 simulation passes inside the
+  image. Env files were absent from `/app`.
+- **Unpinned core install:** 425 passed, 1 failed and 2 collection errors
+  (gymnasium, vectorbt).
+- No other defect was found in the self-review (see the final report).
+
+Tests: **438 passed, 0 skipped, 0 deselected.**
 
 ## Status
 
-**Current task:** final self-review, final suite run, push.
+**Current task:** complete. Final report delivered.
 
-**Confirmed findings:** F-01 to F-17 (`ENGINEERING_AUDIT.md` §15.2).
+**Confirmed findings:** F-01 to F-18 (`ENGINEERING_AUDIT.md` §15.2).
 
 - Critical: F-01.
 - High: F-02 to F-08 and F-11.
 - Medium: F-10, F-13 and F-15.
-- Low: F-09, F-12, F-14, F-16 and F-17.
+- Low/Medium: F-09 and F-18.
+- Low: F-12, F-14, F-16 and F-17.
 
-**Changes completed:** all 17 findings are fixed, with regression tests. No
+**Changes completed:** all 18 findings are fixed, with regression tests. No
 strategy, feature, threshold, budget or schema change.
 
 **Tests performed:**
 
-- The pinned suite: 418 passed.
-- The unpinned core install: 405 passed, 1 failed and 2 collection errors,
+- The pinned suite: 438 passed.
+- The unpinned core install: 425 passed, 1 failed and 2 collection errors,
   all from optional RL and backtest extras that the core install omits.
-- The variant image: see milestone 4.
+- The variant image: see milestone 6.
 - Pre-fix reproductions on `c99c4d0`.
 
 **Outstanding (owner or physical host):**

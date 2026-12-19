@@ -284,7 +284,7 @@ class FillAlreadyApplied(Exception):
 
 
 def apply_fill(strategy, symbol, side, filled_qty, fill_price, db_path=None, order_update=None,
-               broker_order_id=None, reason=None, expected_filled_qty=None):
+               broker_order_id=None, reason=None, expected_filled_qty=None, expected_status=None):
     """
     Applies a BROKER fill to the strategy ledger and its cash budget.
     side: "buy" | "sell". filled_qty is a share/coin quantity (never dollars).
@@ -306,6 +306,12 @@ def apply_fill(strategy, symbol, side, filled_qty, fill_price, db_path=None, ord
     and nothing is written. Two reconciliations of the same broker response can
     therefore never book the same shares twice.
 
+    Review R3: with order_update, a row that is already terminal is never
+    written (FillAlreadyApplied), and `expected_status` adds the row's status
+    to the compare-and-set, because a quantity-only check cannot see a status
+    change that kept the quantity. The order's broker id is filled in (never
+    replaced) in the same transaction.
+
     Non-finite quantities or prices raise ValueError: NaN compares false with
     everything, so `NaN <= 0` used to let it straight into the ledger.
     """
@@ -322,13 +328,20 @@ def apply_fill(strategy, symbol, side, filled_qty, fill_price, db_path=None, ord
         conn.execute("BEGIN IMMEDIATE")
         if order_update is not None:
             oid, ostatus, ofq, ofp = order_update
-            if expected_filled_qty is not None:
-                cur_row = conn.execute('SELECT filled_qty FROM orders WHERE id = ?', (oid,)).fetchone()
-                current = float(cur_row[0] or 0.0) if cur_row else None
-                if current is None or abs(current - float(expected_filled_qty)) > 1e-9 * max(1.0, abs(current)):
-                    raise FillAlreadyApplied(f"order {oid}: filled_qty is {current}, expected {expected_filled_qty}")
+            cur_row = conn.execute('SELECT filled_qty, status FROM orders WHERE id = ?', (oid,)).fetchone()
+            if cur_row is None:
+                raise FillAlreadyApplied(f"order {oid} does not exist")
+            current, cur_status = float(cur_row[0] or 0.0), str(cur_row[1] or "").lower()
+            if cur_status in TERMINAL_ORDER_STATUSES:
+                raise FillAlreadyApplied(f"order {oid} is already {cur_status}")
+            if expected_filled_qty is not None and \
+                    abs(current - float(expected_filled_qty)) > 1e-9 * max(1.0, abs(current)):
+                raise FillAlreadyApplied(f"order {oid}: filled_qty is {current}, expected {expected_filled_qty}")
+            if expected_status is not None and cur_status != str(expected_status).lower():
+                raise FillAlreadyApplied(f"order {oid}: status is {cur_status}, expected {expected_status}")
             conn.execute('''UPDATE orders SET status = ?, filled_qty = ?, filled_avg_price = COALESCE(?, filled_avg_price),
-                            updated_at = ? WHERE id = ?''', (ostatus, float(ofq), ofp, now, oid))
+                            broker_order_id = COALESCE(broker_order_id, ?), updated_at = ? WHERE id = ?''',
+                         (ostatus, float(ofq), ofp, broker_order_id, now, oid))
         row = conn.execute('SELECT qty, avg_entry_price, opened_at FROM positions WHERE strategy = ? AND symbol = ?',
                            (strategy, symbol)).fetchone()
         qty, avg, opened_at = (float(row[0]), float(row[1]), row[2]) if row else (0.0, 0.0, None)
@@ -638,8 +651,32 @@ def reserve_buy_order(strategy, symbol, qty, signal_price, reason=None, client_o
         return cur.lastrowid, available
 
 
-def update_order(order_row_id, status, filled_qty=None, filled_avg_price=None, broker_order_id=None, db_path=None):
+def update_order(order_row_id, status, filled_qty=None, filled_avg_price=None, broker_order_id=None, db_path=None,
+                 expected_status=None, expected_filled_qty=None):
+    """
+    Changes an order row. Returns True if it was changed.
+
+    Review R3: the check and the write are one BEGIN IMMEDIATE transaction on
+    the row as it is NOW:
+      * a row that is already terminal is never changed here (a stale broker
+        snapshot used to reopen a filled order);
+      * with `expected_status` / `expected_filled_qty`, nothing is written
+        unless the row still holds what the caller read (compare-and-set), so
+        a decision computed from an outdated row never overwrites a newer one.
+    """
     with db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute('SELECT status, filled_qty FROM orders WHERE id = ?', (order_row_id,)).fetchone()
+        if row is None:
+            return False
+        cur_status, cur_filled = str(row[0] or "").lower(), float(row[1] or 0.0)
+        if cur_status in TERMINAL_ORDER_STATUSES:
+            return False
+        if expected_status is not None and cur_status != str(expected_status).lower():
+            return False
+        if expected_filled_qty is not None and \
+                abs(cur_filled - float(expected_filled_qty)) > 1e-9 * max(1.0, abs(cur_filled)):
+            return False
         conn.execute('''UPDATE orders SET status = ?,
                             filled_qty = COALESCE(?, filled_qty),
                             filled_avg_price = COALESCE(?, filled_avg_price),
@@ -647,6 +684,17 @@ def update_order(order_row_id, status, filled_qty=None, filled_avg_price=None, b
                             updated_at = ?
                         WHERE id = ?''',
                      (status, filled_qty, filled_avg_price, broker_order_id, utc_now_iso(), order_row_id))
+        return True
+
+
+def order_state(order_row_id, db_path=None):
+    """(status, filled_qty, filled_avg_price) of an order row as stored now, or None."""
+    with db_connection(db_path) as conn:
+        row = conn.execute('SELECT status, filled_qty, filled_avg_price FROM orders WHERE id = ?',
+                           (order_row_id,)).fetchone()
+    if row is None:
+        return None
+    return str(row[0] or ""), float(row[1] or 0.0), (None if row[2] is None else float(row[2]))
 
 
 def release_order_manually(order_row_id, broker_filled_qty, db_path=None):

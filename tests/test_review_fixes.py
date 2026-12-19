@@ -248,3 +248,89 @@ def test_adoption_never_books_non_finite_numbers(db_path, qty, avg):
     portfolio.adopt_position("stable", "SPY", float(qty), float(avg), db_path)
     assert portfolio.get_position_qty("stable", "SPY", db_path) == 0
     assert portfolio.get_strategy_state("stable", db_path)["cash_budget"] == pytest.approx(1000)
+
+
+# ---------------------------------------------------------------------------
+# R3: booked cost and order status stay consistent across retries
+# ---------------------------------------------------------------------------
+
+def test_final_report_revising_a_booked_price_is_quarantined_not_absorbed(db_path):
+    api, oid = _pending_buy(db_path)
+    api.fill_pending(oid, fraction=0.4)                      # 2 @ 100 booked, order still working
+    _reconcile(api, db_path)
+    # Canceled after the partial fill, and the FINAL report revises those 2 shares to 101:
+    # no later report can absorb it, so the order is kept open for a human.
+    api.orders[oid].update(status="canceled", filled_avg_price=101)
+    still, report = _reconcile(api, db_path)
+    assert [o["status"] for o in still] == [ex.INCONSISTENT_FILL] and report["unverified"]
+    assert portfolio.get_position("stable", "SPY", db_path)[:2] == (pytest.approx(2), pytest.approx(100))
+    assert portfolio.order_state(1, db_path)[2] == pytest.approx(100)
+
+
+def test_interim_revision_never_overwrites_the_booked_average(db_path):
+    api, oid = _pending_buy(db_path)
+    api.fill_pending(oid, fraction=0.4)                      # 2 @ 100 booked
+    _reconcile(api, db_path)
+    api.orders[oid]["filled_avg_price"] = 101                # revision, no new shares
+    _reconcile(api, db_path)
+    assert portfolio.order_state(1, db_path)[2] == pytest.approx(100)
+    api.orders[oid].update(status="filled", filled_qty=5, filled_avg_price=106)
+    _reconcile(api, db_path)
+    assert portfolio.get_strategy_state("stable", db_path)["cash_budget"] == pytest.approx(1000 - 530)
+
+
+def test_stale_snapshot_cannot_reopen_a_canceled_order(db_path):
+    api, oid = _pending_buy(db_path)
+    stale, early = portfolio.open_orders("stable", "SPY", db_path)[0], api.get_order(oid)
+    api.cancel_pending(oid)
+    _reconcile(api, db_path)
+    assert portfolio.open_orders("stable", db_path=db_path) == []
+    assert ex._apply_order_state("stable", stale, early, db_path)[0] == "canceled"
+    assert portfolio.open_orders("stable", db_path=db_path) == []
+    assert portfolio.available_budget("stable", db_path) == pytest.approx(1000)
+
+
+def test_same_quantity_status_change_is_detected(db_path):
+    """A quantity-only check cannot see new(0) -> inconsistent_fill(0); the status check can."""
+    api, oid = _pending_buy(db_path)
+    stale = portfolio.open_orders("stable", "SPY", db_path)[0]           # status "new", 0 filled
+    api.orders[oid].update(status="filled", filled_qty=0, filled_avg_price=100)
+    _reconcile(api, db_path)                                             # -> inconsistent_fill, 0 filled
+    old_report = SimpleNamespace(id=oid, status="canceled", filled_qty="0", filled_avg_price=None)
+    ex._apply_order_state("stable", stale, old_report, db_path)
+    assert [o["status"] for o in portfolio.open_orders("stable", db_path=db_path)] == [ex.INCONSISTENT_FILL]
+    assert portfolio.available_budget("stable", db_path) == pytest.approx(500)
+
+
+def test_a_second_worker_reconciling_mid_submission_is_never_overwritten(db_path, monkeypatch):
+    """Concurrent writers, deterministic: another worker books the fill by client id
+    between the broker accepting the order and submit_and_track recording it."""
+    api = FakeAlpaca(prices={"SPY": 100})
+    submit = api.submit_order
+
+    def accept_then_other_worker_reconciles(**kwargs):
+        order = submit(**kwargs)
+        ex.reconcile_open_orders(api, "stable", db_path)        # finds the "submitting" row by client id
+        return order
+
+    monkeypatch.setattr(api, "submit_order", accept_then_other_worker_reconciles)
+    res = ex.submit_and_track(api, "stable", "SPY", "buy", 5, 100, "x", db_path=db_path, **FAST)
+    assert res.filled_qty == 0                                   # this call booked nothing itself
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == pytest.approx(5)    # booked exactly once
+    assert portfolio.get_strategy_state("stable", db_path)["cash_budget"] == pytest.approx(500)
+    assert portfolio.open_orders("stable", db_path=db_path) == []
+    assert portfolio.order_state(1, db_path)[0] == "filled"
+
+
+def test_a_restarted_reconciler_resumes_from_the_stored_row(db_path):
+    api, oid = _pending_buy(db_path)
+    api.fill_pending(oid, fraction=0.4)
+    _reconcile(api, db_path)                                     # first process books 2
+    stale = dict(portfolio.open_orders("stable", "SPY", db_path)[0], filled_qty=0.0, status="new")
+    # A second process holding a pre-fill snapshot of the row tries to book the same 2 shares.
+    ex._apply_order_state("stable", stale, api.get_order(oid), db_path)
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == pytest.approx(2)
+    api.fill_pending(oid)
+    _reconcile(api, db_path)                                     # a fresh reconciliation finishes it
+    assert portfolio.get_position_qty("stable", "SPY", db_path) == pytest.approx(5)
+    assert portfolio.open_orders("stable", db_path=db_path) == []

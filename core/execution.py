@@ -149,20 +149,40 @@ def _fill_contradiction(status, fq, requested_qty):
     return None
 
 
-def _quarantine(strategy, o, broker_id, why, db_path, booked=None, avg=None):
+def _cas(o):
+    """Compare-and-set expectation for a write computed from order row `o` (review R3)."""
+    return dict(expected_status=o.get("status"), expected_filled_qty=float(o.get("filled_qty") or 0.0))
+
+
+def _superseded(o, db_path):
+    """
+    A write computed from row `o` was refused because the row changed meanwhile
+    (another reconciliation, a restart, a human) or is already terminal. The
+    row is left as it is; its current state is returned, and the next
+    reconciliation works from that (review R3).
+    """
+    cur = portfolio.order_state(o["id"], db_path=db_path)
+    if cur is None:
+        return "unresolved", float(o.get("filled_qty") or 0.0), None
+    print(f"[execution] order {o['id']} {o.get('symbol')}: changed while it was being reconciled (now {cur[0]}, "
+          f"{cur[1]} filled); this report was not applied")
+    return cur
+
+
+def _quarantine(strategy, o, broker_id, why, db_path):
     """
     Keeps order row `o` open as INCONSISTENT_FILL: nothing booked, reservation
     kept, entries blocked (R1). Logged and journaled once, when the order enters
     that state, so a report that stays wrong does not repeat every cycle.
     """
+    if not portfolio.update_order(o["id"], INCONSISTENT_FILL, broker_order_id=broker_id, db_path=db_path, **_cas(o)):
+        return _superseded(o, db_path)
     if str(o.get("status") or "").lower() != INCONSISTENT_FILL:
         print(f"[execution] {strategy} order {o['id']} {o['symbol']}: {why}; nothing booked, order kept open "
               f"as {INCONSISTENT_FILL} for reconciliation")
         log_trade(strategy, o["symbol"], "RECONCILE", 0, o.get("requested_qty") or 0, pnl=None,
                   order_id=broker_id, status=INCONSISTENT_FILL, reason=why, db_path=db_path)
-    portfolio.update_order(o["id"], INCONSISTENT_FILL, broker_order_id=broker_id, db_path=db_path)
-    already = float(o.get("filled_qty") or 0.0)
-    return INCONSISTENT_FILL, already, avg if avg is not None else _finite_or_none(o.get("filled_avg_price"))
+    return INCONSISTENT_FILL, float(o.get("filled_qty") or 0.0), _finite_or_none(o.get("filled_avg_price"))
 
 
 def _exc_status_code(exc):
@@ -356,6 +376,12 @@ def _incremental_fill_price(already, prev_avg, cum_qty, cum_avg):
     return price if math.isfinite(price) and price > 0 else None
 
 
+# A report whose average differs from the booked one by more than this (relative)
+# is a price revision, not rounding (review R3).
+PRICE_REVISION_TOLERANCE = 1e-6
+_REVISIONS_NOTED = set()
+
+
 def _apply_order_state(strategy, o, border, db_path):
     """
     Applies any unapplied fill from `border` to the ledger + order row atomically.
@@ -363,6 +389,21 @@ def _apply_order_state(strategy, o, border, db_path):
     reconciliation, a second process) books nothing the second time, because
     the ledger update is conditional on the order row still holding the
     filled quantity this call read (portfolio.apply_fill expected_filled_qty).
+
+    Review R3:
+      * every write is a compare-and-set on the row this call read (`o`),
+        status AND filled quantity, and a terminal row is never reopened. A
+        stale snapshot (read before another reconciliation closed the order)
+        used to set a filled order back to "new";
+      * the stored average is always the average of what was BOOKED; only a
+        booking (apply_fill) changes it. A report that revised the average
+        without adding quantity used to overwrite it, and the next increment
+        was then priced against an average that was never booked
+        (2 @ 100, a revision to 101, then 5 @ 106 booked 528 instead of 530).
+        A revision while the order is still working is noted and left to the
+        next cumulative report, which prices the new shares against what was
+        booked, so the order's total stays exact. A revision in a FINAL report
+        cannot be absorbed: the order is kept open as INCONSISTENT_FILL.
     """
     status, fq, fp = _order_fill_state(border)
     broker_id = str(_attr(border, "id", "") or "") or o.get("broker_order_id")
@@ -378,43 +419,50 @@ def _apply_order_state(strategy, o, border, db_path):
             # Filled quantity without a price cannot be booked. Keep the order in an
             # OPEN local state ("awaiting_fill_price") so the next reconcile retries;
             # writing the broker's terminal status here would lose the fill forever.
-            portfolio.update_order(o["id"], "awaiting_fill_price", broker_order_id=broker_id, db_path=db_path)
+            if not portfolio.update_order(o["id"], "awaiting_fill_price", broker_order_id=broker_id,
+                                          db_path=db_path, **_cas(o)):
+                return _superseded(o, db_path)
             return "awaiting_fill_price", already, fp
         price = _incremental_fill_price(already, prev_avg, fq, fp)
         if price is None:
-            print(f"[execution] {strategy} order {o['id']} {o['symbol']}: cumulative fill {fq} @ {fp} contradicts "
-                  f"the {already} @ {prev_avg} already booked; nothing booked, order kept open")
-            portfolio.update_order(o["id"], INCONSISTENT_FILL, broker_order_id=broker_id, db_path=db_path)
-            return INCONSISTENT_FILL, already, fp
+            return _quarantine(strategy, o, broker_id, f"cumulative fill {fq} @ {fp} contradicts the {already} @ "
+                                                       f"{prev_avg} already booked", db_path)
         try:
             portfolio.apply_fill(strategy, o["symbol"], o["side"], delta, price, db_path=db_path,
                                  order_update=(o["id"], status, fq, fp), broker_order_id=broker_id,
-                                 reason="reconciled broker fill", expected_filled_qty=already)
+                                 reason="reconciled broker fill", **_cas(o))
         except portfolio.FillAlreadyApplied:
-            print(f"[execution] {strategy} order {o['id']}: fill already booked by another reconciliation; skipped")
-            return status, fq, fp
+            return _superseded(o, db_path)
         except ValueError as e:
             # A sell fill larger than the ledger (another strategy's shares, or a wrong
             # ledger). Review R2: this used to close the order as "reconcile_error",
             # showing the shares as filled although nothing was booked, and released
             # it. It now stays open and unverified until a human resolves it (P-8).
             return _quarantine(strategy, o, broker_id, f"broker fill could not be booked: {e}", db_path)
-    elif delta < -tol:
+        return status, fq, fp
+    if delta < -tol:
         # The broker now reports LESS than was already booked: an out-of-order or
         # stale response. Never un-book a fill from it. A non-terminal report is
         # ignored (a newer one will come); a terminal one contradicts the ledger and
         # keeps the order open for a human instead of closing it on bad data.
         if status in TERMINAL_STATUSES:
-            print(f"[execution] {strategy} order {o['id']} {o['symbol']}: broker reports {status} with {fq} filled "
-                  f"but {already} is booked; order kept open as {INCONSISTENT_FILL}")
-            portfolio.update_order(o["id"], INCONSISTENT_FILL, broker_order_id=broker_id, db_path=db_path)
-            return INCONSISTENT_FILL, already, prev_avg
+            return _quarantine(strategy, o, broker_id, f"broker reports {status} with {fq} filled but {already} "
+                                                       "is booked", db_path)
         return o.get("status") or status, already, prev_avg
-    else:
-        portfolio.update_order(o["id"], status, filled_avg_price=fp, broker_order_id=broker_id, db_path=db_path)
-    if broker_id and not o.get("broker_order_id"):
-        portfolio.update_order(o["id"], status, broker_order_id=broker_id, db_path=db_path)
-    return status, fq, fp
+    # No new quantity.
+    if already > tol and fp is not None and prev_avg is not None and \
+            abs(fp - prev_avg) > PRICE_REVISION_TOLERANCE * prev_avg:
+        if status in TERMINAL_STATUSES:
+            return _quarantine(strategy, o, broker_id, f"final report revises the average of the {already} booked "
+                                                       f"shares from {prev_avg} to {fp}", db_path)
+        if (o["id"], fp) not in _REVISIONS_NOTED:
+            _REVISIONS_NOTED.add((o["id"], fp))
+            print(f"[execution] {strategy} order {o['id']} {o['symbol']}: broker revised the average of the {already} "
+                  f"booked shares from {prev_avg} to {fp} with no new quantity; booked average kept, the next "
+                  "cumulative report settles the order's total")
+    if not portfolio.update_order(o["id"], status, broker_order_id=broker_id, db_path=db_path, **_cas(o)):
+        return _superseded(o, db_path)
+    return status, fq, prev_avg
 
 
 def reconcile_open_orders(api, strategy, db_path=None, report=None):
@@ -441,12 +489,17 @@ def reconcile_open_orders(api, strategy, db_path=None, report=None):
                     # Never acknowledged and only just submitted: a miss is not yet proof (R-4).
                     still_open.append({**o, "status": "unresolved"})
                     unverified.append(o["id"])
-                    portfolio.update_order(o["id"], "unresolved", db_path=db_path)
+                    portfolio.update_order(o["id"], "unresolved", db_path=db_path, **_cas(o))
                     print(f"[execution] {strategy} order {o['id']} not found yet; keeping it open (grace period)")
                     continue
                 # The broker AUTHORITATIVELY has no record of it (e.g. paper account reset): it cannot fill.
-                print(f"[execution] {strategy} order {o['id']} unknown at broker; closing it locally")
-                portfolio.update_order(o["id"], "unknown_at_broker", db_path=db_path)
+                if not portfolio.update_order(o["id"], "unknown_at_broker", db_path=db_path, **_cas(o)):
+                    status = _superseded(o, db_path)[0]
+                    if status not in TERMINAL_STATUSES:
+                        still_open.append({**o, "status": status})
+                        unverified.append(o["id"])
+                    continue
+                print(f"[execution] {strategy} order {o['id']} unknown at broker; closed it locally")
                 log_trade(strategy, o["symbol"], "RECONCILE", 0, o["requested_qty"], pnl=None,
                           status="unknown_at_broker", reason=f"broker has no record of order: {err}", db_path=db_path)
                 continue
@@ -454,8 +507,8 @@ def reconcile_open_orders(api, strategy, db_path=None, report=None):
             unverified.append(o["id"])
             if _age_hours(o.get("submitted_at")) * 3600 >= UNRESOLVED_ORDER_ALERT_SECONDS:
                 stale.append(o)
-            if o.get("status") != "unresolved":
-                portfolio.update_order(o["id"], "unresolved", db_path=db_path)
+            if o.get("status") != "unresolved" and portfolio.update_order(o["id"], "unresolved", db_path=db_path,
+                                                                          **_cas(o)):
                 print(f"[execution] {strategy} could not refresh order {o['id']}: {err}")
             continue
         status, fq, fp = _apply_order_state(strategy, o, border, db_path)
@@ -464,7 +517,7 @@ def reconcile_open_orders(api, strategy, db_path=None, report=None):
             # Broker answered, but its numbers cannot be booked (no price yet,
             # unreadable or self-contradictory): the cash effect is unknown, so the
             # entry gate treats the order as unverified too.
-            if status in (INCONSISTENT_FILL, "awaiting_fill_price") or _order_fill_state(border)[1] is None:
+            if status in UNVERIFIED_LOCAL_STATUSES or _order_fill_state(border)[1] is None:
                 unverified.append(o["id"])
                 if _age_hours(o.get("submitted_at")) * 3600 >= UNRESOLVED_ORDER_ALERT_SECONDS:
                     stale.append(o)
@@ -624,7 +677,7 @@ def submit_and_track(api, strategy, symbol, side, qty, signal_price, reason,
             lookup_err = le
         if order is None:
             if _is_definitive_rejection(e):
-                portfolio.update_order(row_id, "rejected", db_path=db_path)
+                portfolio.update_order(row_id, "rejected", db_path=db_path, expected_status="submitting")
                 log_trade(strategy, symbol, side.upper(), signal_price, qty, pnl=None, reason=reason,
                           signal_price=signal_price, status="rejected", filled_qty=0.0,
                           strategy_position_before=owned_qty, account_position_before=account_qty_before,
@@ -633,7 +686,7 @@ def submit_and_track(api, strategy, symbol, side, qty, signal_price, reason,
             # Ambiguous (remediation R-4): no authoritative evidence the order failed. Keep
             # it OPEN so reconcile_open_orders looks it up by client id every cycle; it keeps
             # blocking a duplicate order for the symbol and keeps its budget reservation.
-            portfolio.update_order(row_id, "unresolved", db_path=db_path)
+            portfolio.update_order(row_id, "unresolved", db_path=db_path, expected_status="submitting")
             log_trade(strategy, symbol, side.upper(), signal_price, qty, pnl=None, reason=reason,
                       signal_price=signal_price, status="unresolved", filled_qty=None,
                       strategy_position_before=owned_qty, account_position_before=account_qty_before,
@@ -646,7 +699,15 @@ def submit_and_track(api, strategy, symbol, side, qty, signal_price, reason,
         print(f"[execution] submit raised ({e}) but the broker has the order; continuing with it")
 
     order_id = str(_attr(order, "id", ""))
-    portfolio.update_order(row_id, "new", broker_order_id=order_id, db_path=db_path)
+    # Review R3: this row's own transitions are compare-and-set too. If another
+    # reconciliation (a second worker, by client id) already moved it on, its
+    # newer state is never overwritten; the later writes below then do nothing
+    # and the next reconciliation continues from the stored row.
+    if not portfolio.update_order(row_id, "new", broker_order_id=order_id, db_path=db_path,
+                                  expected_status="submitting"):
+        print(f"[execution] {strategy} {side} {symbol}: order row {row_id} was already updated by a "
+              "reconciliation; leaving it to that")
+    mine = dict(expected_status="new", expected_filled_qty=0.0)
 
     if wait:
         try:
@@ -665,7 +726,7 @@ def submit_and_track(api, strategy, symbol, side, qty, signal_price, reason,
         try:
             realized = portfolio.apply_fill(strategy, symbol, side, filled_qty, filled_avg_price, db_path=db_path,
                                             order_update=(row_id, status, filled_qty, filled_avg_price),
-                                            broker_order_id=order_id, reason=reason, expected_filled_qty=0.0)
+                                            broker_order_id=order_id, reason=reason, **mine)
             booked_qty = filled_qty
         except portfolio.FillAlreadyApplied:
             print(f"[execution] {strategy} {side} {symbol}: fill already booked by a concurrent reconciliation")
@@ -679,11 +740,11 @@ def submit_and_track(api, strategy, symbol, side, qty, signal_price, reason,
         # A fill without a price must stay OPEN locally ("awaiting_fill_price"), exactly as in
         # _apply_order_state; storing the broker's terminal "filled" here lost it (R-4).
         local_status = "awaiting_fill_price" if filled_qty > 0 else status
-        portfolio.update_order(row_id, local_status, filled_avg_price=filled_avg_price, db_path=db_path)
+        portfolio.update_order(row_id, local_status, db_path=db_path, **mine)
     if why is not None:
         print(f"[execution] {strategy} {side} {qty} {symbol}: {why}; nothing booked, order kept open as "
               f"{INCONSISTENT_FILL} for reconciliation")
-        portfolio.update_order(row_id, INCONSISTENT_FILL, db_path=db_path)
+        portfolio.update_order(row_id, INCONSISTENT_FILL, db_path=db_path, **mine)
         status, filled_qty = INCONSISTENT_FILL, 0.0
 
     log_trade(strategy, symbol, side.upper(), signal_price, qty, pnl=realized, reason=reason,

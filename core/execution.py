@@ -139,16 +139,14 @@ def _fill_contradiction(status, fq, requested_qty):
     booked from such a report: the order stays open as INCONSISTENT_FILL, keeps
     its budget reservation and blocks new entries until a consistent report
     arrives or a human resolves it. A legitimate unfilled cancellation
-    ("canceled" / "expired" / "rejected" with a readable 0) is NOT a contradiction.
+    ("canceled" / "expired" / "rejected" with a readable 0) and a partial fill
+    ("partially_filled", or "canceled" / "expired" with part filled) are NOT
+    contradictions. The rules are portfolio.fill_report_problem, the same ones
+    the manual resolution applies (owner policy P-8, follow-up): "filled" means
+    the whole requested quantity, and "rejected" means nothing filled.
     """
-    if fq is None:
-        return "no readable filled quantity in the broker report"
-    if status == "filled" and fq <= 1e-12:
-        return "broker reports the order filled with no filled quantity"
-    req = _finite_or_none(requested_qty)
-    if req is not None and req > 0 and fq > req * (1 + 1e-6) + 1e-9:
-        return f"broker reports {fq} filled on an order for {req}"
-    return None
+    problem = portfolio.fill_report_problem(status, fq, requested_qty)
+    return None if problem is None else problem[1]
 
 
 def _cas(o):
@@ -468,6 +466,12 @@ def _apply_order_state(strategy, o, border, db_path):
             # showing the shares as filled although nothing was booked, and released
             # it. It now stays open and unverified until a human resolves it (P-8).
             return _quarantine(strategy, o, broker_id, f"broker fill could not be booked: {e}", db_path, border)
+        if disputed and not portfolio.is_final_fill_status(status):
+            # Booked, but a non-final report cannot end the dispute (P-8 follow-up):
+            # apply_fill kept the row disputed and added the report to the evidence.
+            print(f"[execution] {strategy} order {o['id']} {o['symbol']}: booked {delta} more from a {status} report; "
+                  "fill dispute stays open until a final report confirms the order")
+            return INCONSISTENT_FILL, fq, fp
         if disputed:
             # apply_fill closed the dispute in the same transaction (P-8).
             _dispute_resolved(strategy, o, broker_id, f"broker reports {status} {fq} @ {fp}; booked {delta} more, "
@@ -485,8 +489,15 @@ def _apply_order_state(strategy, o, border, db_path):
     # No new quantity.
     if disputed:
         # Owner policy P-8: the dispute ends only on evidence that establishes the
-        # booked accounting: the same quantity AND, when anything is booked, the
-        # same average price. A report without a price cannot confirm the cost.
+        # booked accounting: a FINAL broker status (follow-up: a stale working
+        # snapshot or an unrecognised status can repeat the old figures and proves
+        # nothing), a quantity consistent with the order (checked above), the same
+        # quantity as booked AND, when anything is booked, the same average price.
+        # A report without a price cannot confirm the cost.
+        if not portfolio.is_final_fill_status(status):
+            return _quarantine(strategy, o, broker_id, f"broker reports {status} with {fq} filled, which is not a "
+                                                       "final report; a dispute ends only on a final report",
+                               db_path, border)
         if already <= tol:
             agrees = True
         elif fp is None or prev_avg is None:

@@ -406,7 +406,7 @@ def log_trade(strategy, asset, action, price, quantity, pnl=None, reason=None,
               signal_price=None, order_id=None, status=None, filled_qty=None,
               filled_avg_price=None, strategy_position_before=None,
               account_position_before=None, risk_state=None, model_output=None,
-              db_path=None):
+              db_path=None, conn=None):
     """
     Logs a single trade/decision to the database.
     strategy: "stable" | "risky1" | "risky2"
@@ -418,17 +418,31 @@ def log_trade(strategy, asset, action, price, quantity, pnl=None, reason=None,
     reason  : why the trade fired
     The remaining keyword arguments capture the execution outcome so a
     decision can be reconstructed later (audit issue H-03).
+    conn    : an open connection whose transaction the row must join (it is then
+              written with that transaction or not at all); default: its own.
     """
-    with db_connection(db_path) as conn:
-        conn.execute('''
-            INSERT INTO trades (timestamp, strategy, asset, action, price, quantity, pnl, reason,
-                                signal_price, order_id, status, filled_qty, filled_avg_price,
-                                strategy_position_before, account_position_before, risk_state, model_output)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        ''', (utc_now_iso(), strategy, asset, action, float(price or 0.0), float(quantity or 0.0), pnl, reason,
-              signal_price, order_id, status, filled_qty, filled_avg_price,
-              strategy_position_before, account_position_before, risk_state,
-              None if model_output is None else str(model_output)))
+    if conn is not None:
+        return _insert_trade(conn, strategy, asset, action, price, quantity, pnl, reason, signal_price, order_id,
+                             status, filled_qty, filled_avg_price, strategy_position_before,
+                             account_position_before, risk_state, model_output)
+    with db_connection(db_path) as own:
+        _insert_trade(own, strategy, asset, action, price, quantity, pnl, reason, signal_price, order_id, status,
+                      filled_qty, filled_avg_price, strategy_position_before, account_position_before, risk_state,
+                      model_output)
+
+
+def _insert_trade(conn, strategy, asset, action, price, quantity, pnl, reason, signal_price, order_id, status,
+                  filled_qty, filled_avg_price, strategy_position_before, account_position_before, risk_state,
+                  model_output):
+    conn.execute('''
+        INSERT INTO trades (timestamp, strategy, asset, action, price, quantity, pnl, reason,
+                            signal_price, order_id, status, filled_qty, filled_avg_price,
+                            strategy_position_before, account_position_before, risk_state, model_output)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    ''', (utc_now_iso(), strategy, asset, action, float(price or 0.0), float(quantity or 0.0), pnl, reason,
+          signal_price, order_id, status, filled_qty, filled_avg_price,
+          strategy_position_before, account_position_before, risk_state,
+          None if model_output is None else str(model_output)))
 
 
 def log_heartbeat(strategy, status="RUNNING", db_path=None, ready=None, degraded_reason=None):

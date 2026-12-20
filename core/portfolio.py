@@ -29,7 +29,7 @@ import math
 from datetime import datetime, timezone
 
 from core.config import CAPITAL
-from core.logger import db_connection, utc_now_iso, is_readonly
+from core.logger import db_connection, utc_now_iso, is_readonly, log_trade
 
 EVENT_FILL = "FILL"
 EVENT_ADOPT = "ADOPT"
@@ -42,6 +42,15 @@ EVENT_DISPUTE_RESOLUTION = "DISPUTE_RESOLUTION"   # owner policy P-8: an operato
 DISPUTED_STATUS = "inconsistent_fill"
 # Broker statuses after which an order can never fill again.
 BROKER_FINAL_STATUSES = ("filled", "canceled", "cancelled", "expired", "rejected")
+
+
+def is_final_fill_status(status):
+    """
+    True for a broker status after which the order's fills can no longer change
+    (owner policy P-8, follow-up). Only such a report can end a fill dispute.
+    "replaced" is excluded: the fills continue on the replacing order.
+    """
+    return str(status or "").lower() in BROKER_FINAL_STATUSES
 
 
 def _now():
@@ -347,18 +356,34 @@ def apply_fill(strategy, symbol, side, filled_qty, fill_price, db_path=None, ord
                 raise FillAlreadyApplied(f"order {oid}: filled_qty is {current}, expected {expected_filled_qty}")
             if expected_status is not None and cur_status != str(expected_status).lower():
                 raise FillAlreadyApplied(f"order {oid}: status is {cur_status}, expected {expected_status}")
+            disputed_still = cur_status == DISPUTED_STATUS and not is_final_fill_status(ostatus)
+            dispute_id = None
+            if disputed_still:
+                dispute = _open_dispute(conn, oid)
+                dispute_id = dispute[0] if dispute is not None else _insert_dispute(
+                    conn, _order_row(conn, oid), "dispute record created when a fill was booked on an order already "
+                    "marked inconsistent_fill without one", None, now)
             conn.execute('''UPDATE orders SET status = ?, filled_qty = ?, filled_avg_price = COALESCE(?, filled_avg_price),
                             broker_order_id = COALESCE(broker_order_id, ?), updated_at = ? WHERE id = ?''',
-                         (ostatus, float(ofq), ofp, broker_order_id, now, oid))
-            if cur_status == DISPUTED_STATUS:
-                # Owner policy P-8: this booking comes from a broker report that is
+                         (DISPUTED_STATUS if disputed_still else ostatus, float(ofq), ofp, broker_order_id, now, oid))
+            if disputed_still:
+                # Owner policy P-8 (follow-up): a genuine new fill on a disputed order is
+                # booked, but a report that is not final cannot end the dispute (the
+                # order may still change). The row stays disputed and blocking; the
+                # report is added to the evidence.
+                _add_evidence(conn, dispute_id, dict(source="broker_report", broker_status=str(ostatus).lower(),
+                                                     broker_qty=float(ofq), broker_avg=ofp,
+                                                     detail=f"booked {filled_qty} more from a non-final report; the "
+                                                            "dispute stays open until a final report"), now)
+            elif cur_status == DISPUTED_STATUS:
+                # Owner policy P-8: this booking comes from a FINAL broker report that is
                 # consistent in itself and with what was booked before; afterwards the
                 # booked quantity and cost equal the broker's. The dispute ends here,
                 # in the same transaction, with the report as its final evidence.
                 _close_dispute(conn, oid, "resolved_auto", "booked from a consistent broker report", None, None,
                                ostatus, float(ofq), ofp, now,
                                evidence=dict(source="broker_report", broker_status=ostatus, broker_qty=float(ofq),
-                                             broker_avg=ofp, detail="consistent report; fill booked"))
+                                             broker_avg=ofp, detail="consistent final report; fill booked"))
         row = conn.execute('SELECT qty, avg_entry_price, opened_at FROM positions WHERE strategy = ? AND symbol = ?',
                            (strategy, symbol)).fetchone()
         qty, avg, opened_at = (float(row[0]), float(row[1]), row[2]) if row else (0.0, 0.0, None)
@@ -822,6 +847,48 @@ def _same(a, b, rel=1e-9):
     return abs(a - b) <= rel * max(1.0, abs(a), abs(b))
 
 
+def qty_tolerance(requested_qty):
+    """Rounding tolerance for comparing a filled quantity with the requested one."""
+    req = abs(_num(requested_qty) or 0.0)
+    return max(1e-9 * max(1.0, req), req * 1e-6)
+
+
+def fill_report_problem(status, filled_qty, requested_qty):
+    """
+    The consistency rules for a broker fill report, shared by the automatic paths
+    (core.execution: the reply to a submission and every later reconciliation) and
+    the manual planner (_resolution_plan), so that neither can accept what the
+    other refuses (owner policy P-8, follow-up). Side-independent. Returns None
+    when the report is consistent, otherwise (code, message):
+      unreadable      : the filled quantity is missing or not a finite number >= 0;
+      overfilled      : more filled than the order requested;
+      filled_short    : status "filled" with anything but the full requested quantity
+                        (including none). A genuine partial fill is reported as
+                        partially_filled while working, or canceled / expired with
+                        the partial quantity at the end, never as "filled";
+      rejected_filled : status "rejected" with shares filled.
+    Quantities are compared with qty_tolerance(requested). A report whose status is
+    not final is judged only on its quantity.
+    """
+    status = str(status or "").lower()
+    fq = _num(filled_qty)
+    if fq is None or fq < 0:
+        return "unreadable", "no readable filled quantity in the broker report"
+    req = _num(requested_qty)
+    req = req if req is not None and req > 0 else None
+    tol = qty_tolerance(req) if req is not None else 1e-12
+    if req is not None and fq > req + tol:
+        return "overfilled", f"broker reports {fq} filled on an order for {req}"
+    if status == "filled":
+        if fq <= tol:
+            return "filled_short", "broker reports the order filled with no filled quantity"
+        if req is not None and abs(fq - req) > tol:
+            return "filled_short", f"broker reports the order filled with {fq} of the {req} requested"
+    if status == "rejected" and fq > tol:
+        return "rejected_filled", f"broker reports the order rejected with {fq} filled"
+    return None
+
+
 def _add_evidence(conn, dispute_id, evidence, now):
     """Appends an observation; a repeat of the latest one only bumps its count. Returns True if new."""
     ev = dict(evidence or {})
@@ -1007,6 +1074,101 @@ def fill_disputes(strategy=None, order_row_id=None, include_resolved=False, db_p
 
 DISPUTE_RESOLUTION_STATUSES = ("filled", "canceled", "expired", "rejected")
 
+_EVENT_COLS = "id, timestamp, event_type, qty_delta, price, avg_entry_before, qty_before, qty_after"
+
+
+def _no_history(order, why):
+    return ValueError(f"order {order['id']} {order['side']} {order['symbol']}: {why}. The correction cannot be "
+                      "allocated reliably, so nothing was changed and the dispute stays open: resolve it with the owner")
+
+
+def _buy_correction_allocation(conn, order, booked, booked_avg, p, held, avg_entry):
+    """
+    Owner policy P-8 (follow-up): splits the cost correction of a disputed BUY's
+    booked shares (booked @ booked_avg becoming booked @ p) between the shares
+    still held and P&L already realized, derived from the ledger's average-cost
+    history. Putting the whole correction on what is held now is wrong as soon
+    as some of the order's shares have been sold: 2 bought @ 100, 1 sold @ 80,
+    the buy corrected to 101: the remaining share costs 101 (not 102) and the
+    sale realized 1 dollar less.
+
+    The symbol's ledger events from this order's first fill onward are replayed
+    twice under average cost: as booked, and with this order's fills at p. The
+    replay as booked must reproduce every event's recorded quantity and average
+    and the current position, so a gap, a manual change or a write-off is never
+    silently absorbed. Returns (realized adjustment, corrected cost of the
+    shares held now). Raises ValueError (nothing changed) when the history
+    cannot support a reliable allocation.
+    """
+    strategy, symbol, bid = order["strategy"], order["symbol"], order["broker_order_id"]
+    tol = qty_tolerance(max(booked, abs(held), 1.0))
+    if not bid:
+        raise _no_history(order, "it has no broker order id, so its booked fills cannot be found in the ledger")
+    fills = conn.execute("""SELECT id, qty_delta, price FROM ledger_events
+                            WHERE strategy = ? AND symbol = ? AND event_type = ? AND broker_order_id = ? ORDER BY id""",
+                         (strategy, symbol, EVENT_FILL, bid)).fetchall()
+    total = sum(float(f[1]) for f in fills)
+    cost = sum(float(f[1]) * float(f[2] or 0.0) for f in fills)
+    if not fills or any(float(f[1]) <= 0 for f in fills) or abs(total - booked) > tol or \
+            abs(cost - booked * booked_avg) > 1e-6 * max(1.0, booked * booked_avg):
+        raise _no_history(order, f"its fill events in the ledger ({len(fills)} event(s), {total} for ${cost:.2f}) do "
+                                 f"not match the {booked} booked @ {booked_avg}")
+    mine = {f[0] for f in fills}
+    events = conn.execute(f"""SELECT {_EVENT_COLS} FROM ledger_events
+                              WHERE strategy = ? AND symbol = ? AND id >= ? ORDER BY id""",
+                          (strategy, symbol, fills[0][0])).fetchall()
+    first = events[0]
+    q = float(first[6])
+    c_act = c_cor = q * float(first[5] or 0.0)
+    r_act = r_cor = 0.0
+    for eid, ts, etype, dqty, price, avg_before, qb, qa in events:
+        dqty, qb, qa = float(dqty), float(qb), float(qa)
+        where = f"ledger event #{eid} ({etype}, {ts})"
+        if abs(qb - q) > tol or abs(qa - (qb + dqty)) > tol:
+            raise _no_history(order, f"{where} starts at {qb} {symbol} but the history before it ends at {q}")
+        if q > tol and abs(float(avg_before) - c_act / q) > 1e-6 * max(1.0, c_act / q):
+            raise _no_history(order, f"{where} records an average of {avg_before} but average-cost accounting of "
+                                     f"the events before it gives {c_act / q:.6f}")
+        if eid in mine:
+            c_act += dqty * float(price)
+            c_cor += dqty * p
+            q += dqty
+        elif etype in (EVENT_FILL, EVENT_ADOPT) and dqty > 0:
+            c_act += dqty * float(price)
+            c_cor += dqty * float(price)
+            q += dqty
+        elif etype == EVENT_FILL and dqty < 0:
+            sold = -dqty
+            if q <= tol:
+                raise _no_history(order, f"{where} sells {sold} {symbol} from an empty position")
+            r_act += sold * (float(price) - c_act / q)
+            r_cor += sold * (float(price) - c_cor / q)
+            c_act -= sold * c_act / q
+            c_cor -= sold * c_cor / q
+            q -= sold
+            if q <= tol:
+                q, c_act, c_cor = 0.0, 0.0, 0.0
+        else:
+            raise _no_history(order, f"{where} changed {symbol} after this order's fill; how much of the correction "
+                                     "it carried cannot be derived from the ledger")
+    if abs(q - held) > tol or (held > tol and abs(c_act / q - avg_entry) > 1e-6 * max(1.0, avg_entry)):
+        raise _no_history(order, f"the ledger history replays to {q} {symbol} @ "
+                                 f"{(c_act / q) if q > tol else 0.0:.6f}, but the position holds {held} @ {avg_entry}")
+    return r_cor - r_act, (c_cor if held > tol else 0.0)
+
+
+def _changes_since_submission(conn, order, increasing):
+    """The symbol's ledger events after the order was submitted that reduce (or, with
+    `increasing`, increase) the position, or that are not ordinary fills."""
+    rows = conn.execute(f"""SELECT {_EVENT_COLS} FROM ledger_events
+                            WHERE strategy = ? AND symbol = ? AND timestamp >= ? AND
+                                  (broker_order_id IS NULL OR broker_order_id != ?) ORDER BY id""",
+                        (order["strategy"], order["symbol"], order["submitted_at"] or "",
+                         order["broker_order_id"] or "")).fetchall()
+    return [r for r in rows if (float(r[3]) > 0 if increasing else float(r[3]) < 0) or
+            (r[2] not in (EVENT_FILL, EVENT_ADOPT) and abs(float(r[3])) > 0)]
+
+
 
 def _resolution_plan(conn, order_row_id, broker_status, broker_filled_qty, broker_avg_price, allow_evidence_mismatch):
     """
@@ -1027,13 +1189,15 @@ def _resolution_plan(conn, order_row_id, broker_status, broker_filled_qty, broke
     if q is None or q < 0:
         raise ValueError("broker filled quantity must be a finite number >= 0")
     tol = 1e-9 * max(1.0, req)
-    if q > req * (1 + 1e-6) + 1e-9:
-        raise ValueError(f"broker filled quantity {q} exceeds the {req} requested; re-check the broker's fills")
-    if status == "filled" and abs(q - req) > max(tol, req * 1e-6):
-        raise ValueError(f"a 'filled' order filled all {req} requested, not {q}; use canceled or expired for a "
-                         "partial fill")
-    if status == "rejected" and q > tol:
-        raise ValueError("a rejected order filled nothing; give 0 or the correct final status")
+    problem = fill_report_problem(status, q, req)      # the same rules as the automatic paths
+    if problem is not None:
+        code, message = problem
+        raise ValueError({
+            "overfilled": f"broker filled quantity {q} exceeds the {req} requested; re-check the broker's fills",
+            "filled_short": f"a 'filled' order filled all {req} requested, not {q}; use canceled or expired for a "
+                            "partial fill",
+            "rejected_filled": "a rejected order filled nothing; give 0 or the correct final status",
+        }.get(code, message))
     if q <= tol:
         q, p = 0.0, None
     else:
@@ -1076,24 +1240,52 @@ def _resolution_plan(conn, order_row_id, broker_status, broker_filled_qty, broke
         cash_delta = -dc
         qty_delta = dq
         new_qty = held + dq
+        held_cost = held * avg_entry
+        if booked > tol and abs(p - booked_avg) > 1e-12 * max(1.0, booked_avg):
+            # Follow-up: the correction of the booked shares is allocated from the
+            # ledger's average-cost history (part may already be realized).
+            realized_adj, held_cost = _buy_correction_allocation(conn, order, booked, booked_avg, p, held, avg_entry)
+        if dq > tol:
+            later = _changes_since_submission(conn, order, increasing=False)
+            if later:
+                eid, ts, etype = later[0][:3]
+                raise _no_history(order, f"{dq} {symbol} of it were never booked and filled at a time the ledger does "
+                                         f"not record, and ledger event #{eid} ({etype}, {ts}) reduced the position "
+                                         "after the order was submitted, so whether that sale included them cannot "
+                                         "be derived")
+            held_cost += dq * p
         if new_qty > 1e-9:
-            new_avg = (held * avg_entry + dc) / new_qty
+            new_avg = held_cost / new_qty
             if not (math.isfinite(new_avg) and new_avg > 0):
                 raise ValueError(f"the correction of {dc:+.2f} exceeds the cost of the {new_qty} {symbol} still "
                                  "held; resolve it with the owner")
         else:
-            # Nothing held any more: the cost correction of shares already sold is realized.
-            new_qty, new_avg, realized_adj = 0.0, None, -dc
+            new_qty, new_avg = 0.0, None
+        # Conservation: cash moves by the realized part plus the change in the cost of what is held.
+        if abs(cash_delta - (realized_adj - ((new_qty * new_avg if new_qty > 0 else 0.0) - held * avg_entry))) > \
+                1e-6 * max(1.0, abs(dc)):
+            raise ValueError(f"internal check failed: the allocation of {dc:+.2f} does not balance; nothing changed")
     elif side == "sell":
         if dq > held * (1 + 1e-6) + 1e-9:
             raise ValueError(f"the broker shows {dq} more {symbol} sold than booked, but the ledger holds only "
                              f"{held}: resolve the position first (tools/reconcile_position.py)")
+        if dq > tol:
+            # The unbooked shares leave at the average cost of when they were sold; that
+            # equals today's only if nothing has been added to the position since.
+            later = _changes_since_submission(conn, order, increasing=True)
+            if later:
+                eid, ts, etype = later[0][:3]
+                raise _no_history(order, f"{dq} {symbol} of it were sold but never booked, and ledger event #{eid} "
+                                         f"({etype}, {ts}) changed the average cost after the order was submitted, so "
+                                         "their cost basis cannot be derived")
         dq = min(dq, held)
         cash_delta = dc
         qty_delta = -dq
         new_qty = held - dq
         new_qty = 0.0 if new_qty <= 1e-9 else new_qty
         new_avg = avg_entry if new_qty > 0 else None
+        # Proceeds corrections of shares already booked as sold are realized in full:
+        # their cost basis was fixed at the sale and later events cannot change it.
         realized_adj = dc - dq * avg_entry
     else:
         raise ValueError(f"unknown side {side!r}")
@@ -1115,8 +1307,25 @@ def plan_fill_dispute_resolution(order_row_id, broker_status, broker_filled_qty,
                                 allow_evidence_mismatch)
 
 
+_PLAN_FIGURES = ("final_status", "final_qty", "final_avg", "booked_qty", "booked_avg", "qty_adjustment",
+                 "cash_adjustment", "realized_adjustment", "position_before", "position_after")
+
+
+def _plan_differences(expected, plan):
+    """The figures (of _PLAN_FIGURES) on which two plans differ."""
+    def flat(v):
+        return tuple(v) if isinstance(v, (tuple, list)) else (v,)
+    out = []
+    for k in _PLAN_FIGURES:
+        a, b = flat(expected.get(k)), flat(plan.get(k))
+        if len(a) != len(b) or any(not (x == y if isinstance(x, str) or isinstance(y, str)
+                                        else _same(_num(x), _num(y), 1e-9)) for x, y in zip(a, b)):
+            out.append(f"{k} {expected.get(k)} -> {plan.get(k)}")
+    return out
+
+
 def resolve_fill_dispute(order_row_id, broker_status, broker_filled_qty, broker_avg_price, operator, note,
-                         allow_evidence_mismatch=False, db_path=None):
+                         allow_evidence_mismatch=False, db_path=None, expected=None):
     """
     HUMAN-INITIATED, audited resolution of a disputed fill (owner policy P-8,
     tools/reconcile_order.py resolve). The operator states the order's FINAL
@@ -1133,7 +1342,15 @@ def resolve_fill_dispute(order_row_id, broker_status, broker_filled_qty, broker_
         evidence that opened the dispute is kept unchanged.
     Refused: no open dispute, a non-final status, fewer shares than booked,
     figures that differ from the last recorded broker report (unless
-    `allow_evidence_mismatch`), a sell beyond the ledger. Returns the plan.
+    `allow_evidence_mismatch`), a sell beyond the ledger, a ledger history that
+    cannot support a reliable allocation (follow-up). Returns the plan.
+
+    Follow-up: the RECONCILE journal row (status dispute_resolved_manual) is
+    written in the same transaction, so the order, position, cash, ledger event,
+    dispute and journal change together or not at all. `expected`: the plan the
+    operator was shown (the dry run); if the plan computed inside this
+    transaction differs (another writer changed the ledger in between), nothing
+    is changed and ValueError names the differences.
     """
     operator, note = str(operator or "").strip(), str(note or "").strip()
     if not operator or not note:
@@ -1143,6 +1360,11 @@ def resolve_fill_dispute(order_row_id, broker_status, broker_filled_qty, broker_
         conn.execute("BEGIN IMMEDIATE")
         plan = _resolution_plan(conn, order_row_id, broker_status, broker_filled_qty, broker_avg_price,
                                 allow_evidence_mismatch)
+        if expected is not None:
+            differences = _plan_differences(expected, plan)
+            if differences:
+                raise ValueError("the ledger changed since the dry run, so nothing was changed: "
+                                 + "; ".join(differences) + ". Run the dry run again and re-check it")
         order = _order_row(conn, order_row_id)
         if plan["dispute_id"] is None:      # a disputed row from before schema 2: give it its record first
             plan["dispute_id"] = _insert_dispute(conn, order, "dispute record created at manual resolution "
@@ -1186,6 +1408,12 @@ def resolve_fill_dispute(order_row_id, broker_status, broker_filled_qty, broker_
                                      detail=f"{operator}: {note}"),
                        qty_adjustment=plan["qty_adjustment"], cash_adjustment=plan["cash_adjustment"],
                        realized_adjustment=plan["realized_adjustment"])
+        log_trade(strategy, symbol, "RECONCILE", plan["final_avg"] or 0.0, plan["final_qty"],
+                  pnl=plan["realized_adjustment"] or None, order_id=plan["broker_order_id"],
+                  status="dispute_resolved_manual", filled_qty=plan["final_qty"], filled_avg_price=plan["final_avg"],
+                  reason=f"fill dispute #{plan['dispute_id']} resolved by {operator}: qty {plan['qty_adjustment']:+g}, "
+                         f"cash {plan['cash_adjustment']:+.2f}, realized {plan['realized_adjustment']:+.2f}; {note}",
+                  conn=conn)
     return plan
 
 

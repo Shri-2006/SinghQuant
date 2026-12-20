@@ -45,9 +45,17 @@ broker reports figures that agree with the ledger. Otherwise:
         the exact difference. Nothing is ever written off. Refused when the
         figures differ from the broker's last recorded report, unless
         --evidence-differs (say why in --note); refused for fewer shares than
-        are booked and for a sell beyond the ledger. The dispute keeps its
-        original evidence and records who resolved it, when and why;
-        journaled as a DISPUTE_RESOLUTION ledger event and a RECONCILE row.
+        are booked and for a sell beyond the ledger. A buy's cost correction
+        is split between the shares still held and P&L already realized (some
+        of the order's shares may have been sold since), derived from the
+        ledger's average-cost history; if that history cannot support the
+        split (a write-off, a gap, unbooked shares filled around a sale) the
+        resolution is refused and the dispute stays open. The dispute keeps
+        its original evidence and records who resolved it, when and why;
+        journaled as a DISPUTE_RESOLUTION ledger event and a RECONCILE row in
+        the same transaction. With --confirm the plan is recomputed inside that
+        transaction and the command refuses if it differs from the plan it
+        printed (another writer changed the ledger in between).
 
 Without --confirm nothing is changed (dry run). Run it against the live
 database only while the containers are stopped or after `tools/safe_mode.py`,
@@ -212,16 +220,15 @@ def _resolve(a, db_path):
         print("DRY RUN: nothing changed. Check every figure against the broker, then add --confirm.")
         return 0
     try:
+        # The plan printed above must be exactly what is applied: the resolution
+        # recomputes it inside its transaction and refuses if anything changed.
+        # The journal row is written in that same transaction.
         plan = portfolio.resolve_fill_dispute(*args, operator=a.operator, note=a.note,
-                                              allow_evidence_mismatch=a.evidence_differs, db_path=db_path)
+                                              allow_evidence_mismatch=a.evidence_differs, db_path=db_path,
+                                              expected=plan)
     except (ValueError, portfolio.FillAlreadyApplied) as e:
         print(f"REFUSED: {e}")
         return 1
-    log_trade(plan["strategy"], plan["symbol"], "RECONCILE", plan["final_avg"] or 0.0, plan["final_qty"],
-              pnl=plan["realized_adjustment"] or None, order_id=plan["broker_order_id"],
-              status="dispute_resolved_manual", filled_qty=plan["final_qty"], filled_avg_price=plan["final_avg"],
-              reason=f"fill dispute #{plan['dispute_id']} resolved by {a.operator}: qty {plan['qty_adjustment']:+g}, "
-                     f"cash {plan['cash_adjustment']:+.2f}; {a.note}", db_path=db_path)
     print(f"Resolved dispute #{plan['dispute_id']}: order #{plan['order_id']} is now {plan['final_status']}.")
     return 0
 

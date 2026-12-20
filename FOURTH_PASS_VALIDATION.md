@@ -1,6 +1,9 @@
 # Fourth-Pass Validation Report
 
 - **Branch:** `claude/cool-curie-rv9ccr`.
+- **Deployment revision:** a reviewed commit on `claude/independent-review-fixes`,
+  which contains this work and the later fixes. §10 deploys that commit by its
+  full ID.
 - **Base:** `c99c4d0` on `acer-integration-fixes`, verified identical, with no
   extra commits.
 - **Findings:** recorded in detail (F-01 to F-18) in `ENGINEERING_AUDIT.md`
@@ -599,101 +602,277 @@ It prints the status timeline of a simulated week with five interruptions.
 
 ## 10. Exact commands for physical Acer V7 validation
 
-Run these on the Acer as the owner, from the repository directory. They use
-the **paper** account in `.env`, never live. Stop at the first failure and
-keep the output.
+Run these on the Acer as the owner. Stop at the first failure and keep the
+output. They use the **paper** account in `.env`, never live, and only step 6
+uses it at all. The steps share the shell variables `EXPECTED` (step 0) and
+`STAMP` (step 1). Run them in one shell session, or set both again before
+continuing.
+
+There are two phases:
+
+- **Staging (steps 0–5).** Nothing that runs changes.
+  - The reviewed code goes into a separate worktree and is built under its
+    own image tag, `singhquant:staged`.
+  - The tests, the simulations and an upgrade rehearsal run in that image
+    without network and without `.env`. The rehearsal uses an independent
+    copy of the database.
+  - Untouched: the live checkout, the `singhquant:local` image, the running
+    bots, the manually started dashboard and `./database`.
+  - Staging never starts `run.py` or the compose stack, so it can never
+    become a second trading writer.
+- **Activation (step 6).** Gated. It:
+  - stops every writer and the old dashboard;
+  - takes the final schema-1 backup;
+  - switches the live checkout to the reviewed commit and runs the image
+    that was tested;
+  - migrates and starts.
+
+**0. Identify the reviewed revision, the live database and what is running.**
+Use the full 40-character commit ID that was reviewed, never a branch name: a
+branch can move after the review.
 
 ```bash
-cd ~/SinghQuant                       # adjust to the real checkout path
-uname -m                              # expect x86_64 on the Acer V7
+cd ~/SinghQuant                                   # the LIVE checkout; adjust to the real path
+EXPECTED=0000000000000000000000000000000000000000 # replace with the full commit ID that was reviewed and approved
+uname -m                                          # expect x86_64 on the Acer V7
 docker version --format '{{.Server.Version}} {{.Server.Arch}}'
-git fetch origin claude/cool-curie-rv9ccr
-git status --short                    # must be empty before switching
-git rev-parse HEAD > ~/singhquant-pre-fourth-pass-commit.txt
+git status --short                                # must be empty
+git rev-parse HEAD | tee ~/singhquant-pre-fourth-pass-commit.txt
+git fetch origin claude/independent-review-fixes
+git cat-file -t "$EXPECTED"                       # must print: commit
+git merge-base --is-ancestor "$EXPECTED" FETCH_HEAD && echo "OK: the reviewed commit is on claude/independent-review-fixes"
+ls -la database/trades.db                         # the live database
+docker ps --format '{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
+pgrep -af 'run.py|streamlit' || echo "no SinghQuant process outside containers"
+sudo ss -ltnp | grep ':8501 ' || echo "nothing listens on 8501"
 ```
 
-**1. Back up the live database** (safe while the bots run; it uses SQLite's
-backup API):
+Write down three things:
+- every process or container that writes the database (`trading_bots`, or a
+  `run.py` started by hand);
+- how each was started;
+- what holds port 8501. The older dashboard was started by hand, bound to
+  127.0.0.1:8501. If `ss` names `docker-proxy`, it runs in a container:
+  `docker ps --filter publish=8501`. A `0.0.0.0:8501` or `[::]:8501` entry
+  means a dashboard is exposed on every interface (the old compose file
+  publishes `8501:8501`). Record it; step 6 stops it.
+
+This section assumes the Phase 2 layout: every writer uses
+`./database/trades.db`. If any writer uses another file, such as
+`./trades.db`, stop here and do the one-time cutover in `docs/DEPLOYMENT.md`
+first. This section does not replace it.
+
+**1. Back up the live database and keep a verified copy.** This is safe while
+the bots run, because it uses SQLite's backup API. It writes a
+self-contained file, runs `integrity_check` on it and prints its SHA-256.
 
 ```bash
-docker compose exec trading_bots python -m tools.db_maintenance backup /app/database/backups/pre-fourth-pass-$(date +%F-%H%M).db
-ls -la database/backups/
+STAMP=$(date +%F-%H%M)
+docker compose exec trading_bots python -m tools.db_maintenance backup /app/database/backups/pre-fourth-pass-$STAMP.db
 ```
 
-If the stack is not running, use this instead:
+If the bots do not run under compose, use this instead. It is an explicit
+command, so it does not migrate:
 
 ```bash
-docker compose run --rm --no-deps migrate python -m tools.db_maintenance backup /app/database/backups/pre-fourth-pass-$(date +%F-%H%M).db
+docker compose run --rm --no-deps migrate python -m tools.db_maintenance backup /app/database/backups/pre-fourth-pass-$STAMP.db
 ```
 
-**2. Switch code and build the real image** (with RL; needs
-download.pytorch.org):
+Keep a read-only copy outside `./database`. Nothing in this procedure mounts
+it or writes to it:
 
 ```bash
-git checkout claude/cool-curie-rv9ccr
-git log -1 --oneline
-docker compose build
+mkdir -p ~/singhquant-backups
+cp database/backups/pre-fourth-pass-$STAMP.db ~/singhquant-backups/
+sha256sum database/backups/pre-fourth-pass-$STAMP.db ~/singhquant-backups/pre-fourth-pass-$STAMP.db \
+  | tee ~/singhquant-backups/pre-fourth-pass-$STAMP.sha256         # both hashes must equal the one the backup printed
+chmod a-w ~/singhquant-backups/pre-fourth-pass-$STAMP.db
+python3 -c "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro', uri=True); print(c.execute('PRAGMA quick_check').fetchone()[0], 'schema', c.execute('PRAGMA user_version').fetchone()[0])" \
+  ~/singhquant-backups/pre-fourth-pass-$STAMP.db                   # must print: ok schema 1
 ```
 
-**3. Run the test suite inside the built image, without network:**
+**2. Stage the reviewed code and build it under its own tag.** This needs
+download.pytorch.org for the RL build.
 
 ```bash
-docker run --rm --network none singhquant:local python -m pytest tests/ -q -p no:cacheprovider
+git worktree add --detach ~/singhquant-staging "$EXPECTED"
+cd ~/singhquant-staging
+test "$(git rev-parse HEAD)" = "$EXPECTED" && echo "OK: staging worktree is at the reviewed commit"
+git status --short                                # must be empty
+docker build -t singhquant:staged .
+docker image inspect singhquant:staged --format '{{.Id}} {{.Architecture}}'
+cd ~/SinghQuant
 ```
 
-Expected at `0ea5f1b`: `437 passed, 1 skipped`. The skip is
-`test_infra_compose.py`, "not a git checkout". With the independent-review fixes
-and owner policies P-8 and P-9 (branch `claude/independent-review-fixes`)
-the expected result is `576 passed, 1 skipped`. This count is inferred from
-the pinned venv (577 passed) and has not yet been observed in an image. Anything else is a finding: keep the output.
+Never run `docker compose` in the staging worktree. Its compose file names the
+image `singhquant:local`, so a build or start there would replace the image
+the running stack restarts from. It would also start a second writer.
 
-**4. Smoke test and outage simulations inside the image, without network:**
+**3. Run the test suite inside the staged image, without network:**
 
 ```bash
-docker run --rm --network none singhquant:local python -m tools.smoke_imports --require-rl
-docker run --rm --network none singhquant:local python -m tools.outage_simulation --scenario dec18
-docker run --rm --network none singhquant:local python -m tools.outage_simulation --scenario week
-docker run --rm --network none singhquant:local python -m tools.outage_simulation --scenario flapping
+docker run --rm --network none singhquant:staged python -m pytest tests/ -q -p no:cacheprovider
+```
+
+Expected results:
+- At `0ea5f1b`: `437 passed, 1 skipped`. The skip is
+  `test_infra_compose.py`, "not a git checkout".
+- At the tip of `claude/independent-review-fixes`: `649 passed, 1 skipped`.
+  That tip includes the independent-review fixes, owner policies P-8 and P-9
+  and the P-8 follow-up. The count is inferred from the pinned venv
+  (650 passed) and has not yet been observed in an image.
+
+Anything else is a finding: keep the output.
+
+**4. Smoke test and the six outage simulations in the staged image, without
+network:**
+
+```bash
+docker run --rm --network none singhquant:staged python -m tools.smoke_imports --require-rl
+for strategy in stable risky1; do
+  for scenario in dec18 week flapping; do
+    docker run --rm --network none singhquant:staged \
+      python -m tools.outage_simulation --strategy "$strategy" --scenario "$scenario" \
+      || { echo "FAILED: $strategy $scenario"; break 2; }
+  done
+done
 ```
 
 Each must end with `RESULT: PASS` (exit code 0).
 
-**5. Check the backed-up database with the new code.** The check is
-read-only and never migrates. A backup taken from the current Acer code
-reports `schema 1 (code expects 2)`; that is expected. The `migrate` service
-upgrades the live database to version 2 at step 6, after this backup (§13).
+**5. Rehearse the upgrade on an independent copy.** During staging the staged
+image never mounts `./database` or `~/singhquant-backups`. Make two copies of
+the verified backup in their own directory: one to upgrade, one to compare
+against.
 
 ```bash
-docker run --rm --network none -v "$PWD/database/backups:/b" singhquant:local python -m tools.db_maintenance check --db /b/$(ls -t database/backups | head -1)
+mkdir ~/singhquant-rehearsal                      # must not exist yet
+cp ~/singhquant-backups/pre-fourth-pass-$STAMP.db ~/singhquant-rehearsal/trades.db
+cp ~/singhquant-backups/pre-fourth-pass-$STAMP.db ~/singhquant-rehearsal/v1-reference.db
+chmod u+w ~/singhquant-rehearsal/*.db
+rehearse() { docker run --rm -i --network none -v "$HOME/singhquant-rehearsal:/app/database" \
+  -e SINGHQUANT_DB_PATH=/app/database/trades.db singhquant:staged "$@"; }
+rehearse python -m tools.db_maintenance check --db /app/database/trades.db     # schema 1 (code expects 2): expected
+rehearse python -m tools.db_maintenance migrate --db /app/database/trades.db   # migrated /app/database/trades.db to schema 2
+rehearse python -m tools.db_maintenance migrate --db /app/database/trades.db   # prints the same line; the comparison below shows it changed nothing
+rehearse python -m tools.db_maintenance check --db /app/database/trades.db     # schema 2 (code expects 2), quick_check ok
+rehearse python - <<'EOF'
+import sqlite3
+old = sqlite3.connect("file:/app/database/v1-reference.db?mode=ro", uri=True)
+new = sqlite3.connect("file:/app/database/trades.db?mode=ro", uri=True)
+def tables(c):
+    return {n: s for n, s in c.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+before, after = tables(old), tables(new)
+rows = lambda c, t: c.execute(f'SELECT * FROM "{t}" ORDER BY rowid').fetchall()
+print("tables compared:", len(before))
+print("definition changed:", [t for t in before if before[t] != after.get(t)] or "none")
+print("rows changed:", [t for t in before if t in after and rows(old, t) != rows(new, t)] or "none")
+print("added:", sorted(set(after) - set(before)))
+print("schema", old.execute("PRAGMA user_version").fetchone()[0], "->", new.execute("PRAGMA user_version").fetchone()[0])
+EOF
+rehearse python -m tools.reconcile_order disputes  # must print: No open fill disputes.
 ```
 
-**6. Start and verify:**
+What must hold:
+- `definition changed: none`;
+- `rows changed: none`;
+- `added: ['fill_dispute_evidence', 'fill_disputes']`;
+- `schema 1 -> 2`.
+
+Then delete `~/singhquant-rehearsal`. It is a copy and is never used for
+trading.
+
+**6. Activate: stop every writer, back up, switch, migrate, start.**
 
 > **Gated: run this step only when BOTH conditions hold.**
 >
 > 1. **Owner approval.** The owner has explicitly approved starting the
->    trading services on this host, after reviewing the branch.
-> 2. **Physical-host validation.** Steps 1 to 5 passed on this host:
->    - the backup is taken and verified;
->    - the image is built;
->    - the full suite passes inside the image without network;
->    - the smoke test and the three outage simulations pass inside the image;
->    - the database check passes.
+>    trading services on this host, after reviewing commit `$EXPECTED`.
+> 2. **Physical-host validation.** Steps 0 to 5 passed on this host:
+>    - the revision is verified;
+>    - the schema-1 backup is taken and verified;
+>    - the staged image is built;
+>    - the full suite passes inside it without network;
+>    - the smoke test and the six outage simulations pass;
+>    - the rehearsal on the copy left every historical row and table
+>      definition unchanged.
 >
-> `docker compose up -d` starts the trading services: it is not a test.
-> Never start a second writer on the same Alpaca account or database: stop
-> any other host's `trading_bots` first.
+> `docker compose up -d` starts the trading services: it is not a test. There
+> must never be a second writer on the same Alpaca account or database.
+> Stop every bot on this host, and on any other host (Azure, a future
+> Oracle), before starting this one.
 >
 > Policy P-9 is implemented. The compose file publishes the dashboard on the
-> host's loopback interface only (`127.0.0.1:8501:8501`); reach it with the
-> SSH tunnel or Tailscale steps in `docs/REMOTE_ACCESS.md`. Keep the Acer's
-> existing loopback binding and SSH tunnel. After starting, confirm the
-> binding with the first two commands below before anything else.
+> host's loopback interface only (`127.0.0.1:8501:8501`). Reach it with the
+> SSH tunnel or Tailscale steps in `docs/REMOTE_ACCESS.md`. Never change the
+> mapping to another interface or port to get around a busy port.
+
+Stop every writer and the old dashboard, then confirm that none is left. Use
+the list from step 0.
 
 ```bash
-docker compose up -d
-docker compose port dashboard 8501          # must print 127.0.0.1:8501
-ss -ltn | grep ':8501 '                     # only 127.0.0.1:8501; stop everything if 0.0.0.0 or [::] appears
+cd ~/SinghQuant                                   # the LIVE checkout
+docker compose down                               # the old stack, if it runs under compose (clean SIGTERM stop)
+# Stop each bot or dashboard started by hand the way it was started:
+# its terminal, its tmux or screen session, or its service.
+docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}'           # no SinghQuant container may remain
+pgrep -af 'run.py|streamlit' || echo "no SinghQuant process outside containers"
+sudo ss -ltnp | grep ':8501 ' || echo "8501 is free"
+```
+
+Port 8501 must now be free. If the older manually started dashboard still
+holds 127.0.0.1:8501:
+1. Identify it.
+   - If `ss` names `docker-proxy`, it is a container: run
+     `docker ps --filter publish=8501`, then `docker stop` that container.
+   - Otherwise it is a host process. Check it with
+     `ps -o pid,user,lstart,cmd -p PID`, using the PID that `ss` printed.
+     Stop it the way it was started, or with `kill PID` (SIGTERM).
+2. Run `sudo ss -ltnp | grep ':8501 '` again and confirm it prints nothing.
+
+Do not leave the old dashboard running beside the new stack. It is old code
+reading a database that is about to be upgraded, it holds the port the
+compose dashboard needs, and a dashboard started from this checkout would
+also be running files that change under it at `git checkout`.
+
+If `docker compose up -d` has already run while the port was taken:
+- the `dashboard` container fails with a bind error ("port is already
+  allocated" or "address already in use");
+- `migrate` and `trading_bots` start anyway.
+
+In that case, stop the old dashboard as above, then run
+`docker compose up -d --no-build dashboard`. Never publish the dashboard on
+another port or interface instead.
+
+Take the final schema-1 backup with every writer stopped. This is the
+rollback point (§13). `tools.db_maintenance` never migrates, so the database
+and this backup stay at schema 1.
+
+```bash
+STAMP2=$(date +%F-%H%M)
+docker run --rm --network none -v "$PWD/database:/app/database" -e SINGHQUANT_DB_PATH=/app/database/trades.db \
+  singhquant:staged python -m tools.db_maintenance backup /app/database/backups/pre-activation-$STAMP2.db
+cp database/backups/pre-activation-$STAMP2.db ~/singhquant-backups/
+sha256sum database/backups/pre-activation-$STAMP2.db ~/singhquant-backups/pre-activation-$STAMP2.db \
+  | tee ~/singhquant-backups/pre-activation-$STAMP2.sha256
+chmod a-w ~/singhquant-backups/pre-activation-$STAMP2.db
+python3 -c "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro', uri=True); print(c.execute('PRAGMA quick_check').fetchone()[0], 'schema', c.execute('PRAGMA user_version').fetchone()[0])" \
+  ~/singhquant-backups/pre-activation-$STAMP2.db                   # must print: ok schema 1
+```
+
+Switch to exactly what was tested, then migrate and start:
+
+```bash
+docker image inspect singhquant:local >/dev/null 2>&1 && docker tag singhquant:local singhquant:pre-fourth-pass   # keep the old image for §13
+git checkout --detach "$EXPECTED"
+test "$(git rev-parse HEAD)" = "$EXPECTED" && echo "OK: live checkout is at the reviewed commit"
+docker tag singhquant:staged singhquant:local     # the image tested in steps 3-5; no rebuild
+docker compose run --rm --no-deps migrate          # migrated /app/database/trades.db to schema 2
+docker compose run --rm --no-deps migrate python -m tools.db_maintenance check   # schema 2 (code expects 2), quick_check ok
+docker compose up -d --no-build
+docker compose port dashboard 8501                 # must print 127.0.0.1:8501
+sudo ss -ltnp | grep ':8501 '                      # only 127.0.0.1:8501, owned by docker-proxy; stop everything if 0.0.0.0 or [::] appears
 docker compose ps
 docker compose logs --since 10m trading_bots | grep -E "startup reconciliation complete|loaded and verified|UNAVAILABLE|INTERNAL FAULT|Traceback"
 docker compose exec trading_bots python -m tools.healthcheck report
@@ -701,6 +880,9 @@ docker compose exec trading_bots python -m tools.reconcile_order
 docker compose exec trading_bots python -m tools.reconcile_position
 docker compose exec trading_bots python -m tools.safe_mode status
 ```
+
+Keep the staging worktree until the supervised session has passed, then
+remove it with `git worktree remove ~/singhquant-staging`.
 
 Then run the database checks in §12 and compare them with the Alpaca paper
 dashboard.
@@ -890,8 +1072,8 @@ To resolve problems:
 - **A disputed fill** (`inconsistent_fill`, policy P-8): the broker's report
   contradicts what is booked. You see `FILL DISPUTE #N` in
   `tools.reconcile_order` and a `FILL DISPUTE UNRESOLVED` alert after 1 h.
-  - The engine ends the dispute by itself when the broker's figures agree with
-    the ledger.
+  - The engine ends the dispute by itself only when a **final** broker report
+    agrees with the ledger. A working or unrecognised report never ends it.
   - Otherwise follow `docs/DEPLOYMENT.md`, "Resolving a disputed fill":
     `tools.reconcile_order disputes`, then
     `resolve ... --operator ... --note ...` as a dry run, then with
@@ -925,10 +1107,14 @@ The fourth pass itself did not change the schema. Owner policy P-8 did. On
   `acer-integration-fixes`) and the fourth-pass tip `0ea5f1b`.
 - There is no down-migration. Dropping the two tables would destroy the audit
   record of every fill dispute, so it is deliberately not provided.
-- Rolling back the code therefore means restoring the pre-deployment backup
-  (§10 step 1).
-- The migration happens when `docker compose up -d` runs the `migrate`
-  service (§10 step 6). It also happens when anything from this branch
+- Rolling back the code therefore means restoring a schema-1 backup. Use
+  the final one, `pre-activation-…`, taken in §10 step 6 after every writer
+  stopped and immediately before the migration. The step-1 backup is older:
+  use it only if the step-6 backup is missing or fails its check.
+- The live migration happens in §10 step 6, at the explicit
+  `docker compose run --rm --no-deps migrate`, and again (a no-op) when
+  `docker compose up -d` runs the `migrate` service. The step-5 rehearsal
+  migrates only its own copy. A migration also happens when anything from this branch
   imports `core.logger` without `SINGHQUANT_NO_AUTO_MIGRATE=1`, for example
   `tools.reconcile_order` or `tools.reconcile_position`. Take the backup
   before running any of them against the live database.
@@ -942,14 +1128,25 @@ docker compose down                                    # clean SIGTERM stop of e
 docker compose run --rm --no-deps migrate python -m tools.db_maintenance checkpoint   # must print busy=0
 mv database/trades.db database/trades.db.after-fourth-pass
 rm -f database/trades.db-wal database/trades.db-shm
-cp database/backups/pre-fourth-pass-YYYY-MM-DD-HHMM.db database/trades.db
-git checkout "$(cat ~/singhquant-pre-fourth-pass-commit.txt)"
-docker compose build
-docker compose up -d
+cp ~/singhquant-backups/pre-activation-YYYY-MM-DD-HHMM.db database/trades.db
+chmod u+w database/trades.db
+sha256sum database/trades.db                           # must match ~/singhquant-backups/pre-activation-YYYY-MM-DD-HHMM.sha256
+git checkout --detach "$(cat ~/singhquant-pre-fourth-pass-commit.txt)"
+docker tag singhquant:pre-fourth-pass singhquant:local # the old image kept in §10 step 6; only if that tag is missing: docker compose build
+docker compose up -d --no-build trading_bots           # starts migrate, then the bots; NOT the old compose dashboard
 ```
 
-The checkpoint must run before `git checkout`, while the image still
-understands version 2.
+Run the checkpoint before `git checkout` and before the image is switched
+back: only the new image understands version 2.
+
+Never run a plain `docker compose up -d` on the old commit. The compose
+file of `acer-integration-fixes` publishes the dashboard as `8501:8501`, on
+every interface, which policy P-9 forbids. Start the old dashboard only the
+way it ran before the upgrade, bound to 127.0.0.1:8501, and check that with
+`sudo ss -ltnp | grep ':8501 '`.
+
+If the old bots ran outside compose before the upgrade, restart them the way
+they were started, instead of the last command. Start only one writer.
 
 `database/trades.db.after-fourth-pass` keeps everything recorded after the
 backup:

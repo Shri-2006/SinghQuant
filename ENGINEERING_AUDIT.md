@@ -1431,8 +1431,8 @@ These are detailed in `FOURTH_PASS_VALIDATION.md` §4. In short:
 | P-5 | `MAX_POSITION_SIZE` | A sizing target, not a fill cap: slippage can exceed it slightly (the Dec 18 AAPL, MSFT and DIA fills) | Enforce on fills |
 | P-6 | Kill-switch confirmation across an outage | The pending streak is kept through an outage, neither advanced nor reset. The confirming reading after it is broker-corroborated | Reset the streak after an outage |
 | P-7 | Docker restart policy | Use the repository's `restart: unless-stopped`. run.py bounds its own restarts | A Docker-side `on-failure:N` cap (see validation §8) |
-| P-8 | Unbookable or contradictory broker fill (independent review R2) | **Decided by the owner and implemented (`6792f07`, see §15.7).** The strategy-wide entry block is kept. A dispute has a durable record with the original evidence and an append-only evidence log. Nothing but consistent broker evidence or an audited operator resolution ends it; the release tool refuses a disputed order outright | (decided) |
-| P-9 | Dashboard binding and §10 step 6 (independent review) | **Decided by the owner and implemented (`ce1f8db`, see §15.7).** The compose file publishes `127.0.0.1:8501:8501`; Streamlit still listens on `0.0.0.0` inside the container. Access is by SSH tunnel or Tailscale (`docs/REMOTE_ACCESS.md`). §10 step 6 runs only with owner approval after steps 1–5 pass on the physical host | (decided) |
+| P-8 | Unbookable or contradictory broker fill (independent review R2) | **Decided by the owner and implemented (`6792f07`, see §15.7).** The strategy-wide entry block is kept. A dispute has a durable record with the original evidence and an append-only evidence log. Nothing but consistent broker evidence or an audited operator resolution ends it; the release tool refuses a disputed order outright. Follow-up (§15.8): the engine and the planner share one set of status and quantity rules, only a final report clears a dispute, and a buy correction after a partial exit is split from the ledger's average-cost history | (decided) |
+| P-9 | Dashboard binding and §10 step 6 (independent review) | **Decided by the owner and implemented (`ce1f8db`, see §15.7).** The compose file publishes `127.0.0.1:8501:8501`; Streamlit still listens on `0.0.0.0` inside the container. Access is by SSH tunnel or Tailscale (`docs/REMOTE_ACCESS.md`). §10 step 6 (activation) runs only with owner approval after steps 0–5 (staging, §15.8 item 4) pass on the physical host | (decided) |
 
 ### 15.6 Remaining risks after the fourth pass
 
@@ -1485,7 +1485,8 @@ The policy as implemented:
    - *Automatic (`resolved_auto`).* The broker reports a final status whose
      quantity and average price agree with what is booked (within the
      existing price-revision tolerance), or a consistent fill that can be
-     booked now. It is booked once, in the same transaction that closes the
+     booked now. (§15.8 items 1–2 tightened this: a consistent final report
+     only, under the same status and quantity rules as the manual planner.) It is booked once, in the same transaction that closes the
      dispute. A RECONCILE `dispute_resolved` journal row is written.
    - *Manual (`resolved_manual`).* `python -m tools.reconcile_order resolve`
      (procedure in `docs/DEPLOYMENT.md`, "Resolving a disputed fill").
@@ -1522,7 +1523,9 @@ The policy as implemented:
    - The original evidence row is never changed.
    - For a buy, a cost correction goes into the cost basis of the shares
      still held, or is realized if they have been sold. For a sell, the
-     proceeds correction is realized.
+     proceeds correction is realized. (Superseded by §15.8 item 3: after a
+     partial exit, the correction is split from the ledger's average-cost
+     history.)
 5. **Protective exits are kept, without duplicates.** A sell may proceed
    while the strategy has a disputed buy of that symbol only when the broker
    has reported that buy final or has no record of it. Such a buy can no
@@ -1596,6 +1599,235 @@ created late.
 `docker compose config` was checked on a scratch copy. Nothing ran on the
 Acer V7, Azure, Oracle, ARM64 or against a real broker. The dispute
 procedures were exercised only against FakeAlpaca and temporary databases.
+
+### 15.8 P-8 follow-up (review of `b931d81`, 2026-12-20)
+
+Branch `claude/independent-review-fixes`. A further independent review of
+`b931d81` found three defects in the P-8 implementation and one in the
+deployment guide. It supplied `tests/test_p8_followup.py`, committed
+unchanged in `059cab6` (sha256 `ebc085602d1a3910...`). Run unchanged:
+
+| Code | Result |
+|---|---|
+| `b931d81` | **9 failed, 1 passed**. The pass is the control. Failures: `test_inconclusive_status_does_not_clear_a_price_dispute` (4 cases), `test_contradictory_status_and_quantity_never_book` (4), `test_price_correction_after_selling_one_of_two_shares` (1) |
+| `7126222` | **10 passed** |
+
+The 22 original probes and the six policy tests are unchanged and pass.
+
+#### 1. One set of fill-report rules (`7126222`)
+
+**Before.** The engine's check (`_fill_contradiction`) caught only three
+cases: an unreadable quantity, more than requested, and "filled" with
+nothing. A 5-share order reported "filled" with 2, or "rejected" with 2:
+- booked 2 shares;
+- spent $200;
+- flagged nothing for review.
+
+The reply to the submission and every later reconciliation behaved the
+same way. The manual planner refused the same report.
+
+**After.** `portfolio.fill_report_problem(status, filled_qty, requested_qty)`
+is the one rule. These use it:
+- the reply to a submission;
+- every reconciliation;
+- the manual planner, which keeps its refusal messages word for word.
+
+The rule:
+- the quantity must be readable;
+- never more than requested;
+- "filled" means the whole requested quantity;
+- "rejected" means nothing filled.
+
+The rounding tolerance is `max(1e-9 * max(1, requested), 1e-6 * requested)`.
+For a 5-share order, 4.999999 and 5.000004 are accepted, while 4.99 and 5.01
+are not.
+
+A contradictory report:
+- books nothing;
+- keeps the order's reservation and the evidence;
+- marks the order `inconsistent_fill`;
+- blocks the strategy's entries.
+
+This applies to buys and sells. Partial fills (`partially_filled`, or
+`canceled` / `expired` with part filled) are unchanged.
+
+#### 2. Conclusive evidence before a dispute is cleared (`7126222`)
+
+**Before.** With no new quantity, a report that repeated the booked figures
+cleared the dispute whatever its status. Each of these ended a price dispute
+as `resolved_auto`:
+- a stale `partially_filled` snapshot;
+- an unrecognised status;
+- "filled" or "rejected" with 2 of 5.
+
+**After.**
+- *No new quantity.* A dispute is cleared only by all of the following:
+  - a final status (`filled`, `canceled`/`cancelled`, `expired`,
+    `rejected`);
+  - a quantity consistent with the order (item 1);
+  - the booked quantity;
+  - when anything is booked, the booked average price.
+
+  Anything else is added to the evidence; a consecutive repeat increments
+  `times_seen`. The order stays disputed, reserved and blocking.
+- *A genuine new fill on a disputed order.* It is still booked: it is
+  neither suppressed nor left unbooked. If the report is not final,
+  `apply_fill` keeps the order disputed in the same transaction:
+  - it creates the dispute record first if a legacy row lacked one;
+  - it adds the evidence "booked N more from a non-final report";
+  - the unfilled balance keeps its reservation and entries stay blocked.
+
+  A later final report that agrees closes the dispute once.
+- The history survives restarts. In a test, a non-final report books 3 of
+  5 shares. The dispute stays open and the unfilled 2 shares ($200) stay
+  reserved. After a restart, the final report resolves the dispute once,
+  with a three-entry evidence history.
+- Protective exits of settled disputed buys are unchanged. A stale report
+  does not block the exit.
+- The valid final `canceled` report (the reviewer's control) still resolves
+  once.
+
+#### 3. A buy's price correction is allocated from the ledger's average-cost history (`7126222`)
+
+**Before.** A manual buy correction went entirely into the cost of the
+shares still held. Example: 2 bought @ 100, 1 sold @ 80, then the broker's
+final report is 101. The result was:
+- position 1 @ 102;
+- realized P&L 0;
+- cash −2.
+
+The −$1 carried by the share already sold landed on the share still held.
+
+**After.** Position 1 @ 101, realized −1, cash −2. Dry run, ledger,
+journal and position agree. The planner (`_buy_correction_allocation`)
+works as follows:
+- It finds the order's FILL events by broker order id. Their count, sum
+  and cost must match what is booked.
+- It replays every ledger event of the symbol from the order's first fill,
+  using average-cost accounting, twice:
+  - as booked;
+  - with the order's fills at the corrected price.
+- The replay as booked must reproduce every recorded `qty_before`,
+  `qty_after` and `avg_entry_before`, and must end at the current position.
+- The difference between the two replays splits the correction:
+  - the part carried by shares sold since goes to realized P&L;
+  - the rest goes to the cost of what is held.
+- A conservation check guards the result. The planner never uses the
+  present quantity alone.
+- Unbooked shares of a buy are added at the broker's price. A buy needs
+  no allocation for them, unless a sale or a non-fill quantity change came
+  after submission; then it refuses.
+- A sell's proceeds correction stays fully realized. Unbooked sold shares
+  refuse if a purchase, an adoption or a non-fill quantity change came
+  after the sell was submitted, because their cost basis is then unknown.
+
+**Refusals.** These leave everything unchanged and the dispute open, with a
+specific message ending "The correction cannot be allocated reliably, so
+nothing was changed and the dispute stays open: resolve it with the owner":
+- no broker order id;
+- fill events that do not match the booking;
+- a gap in the recorded quantities, or a tampered recorded average;
+- a write-off, an earlier dispute resolution or any other non-fill event
+  after the order's fill;
+- a history that does not end at the current position;
+- unbooked shares around a sale (see above).
+
+**Atomicity and competing writers.**
+- `resolve_fill_dispute` now writes the RECONCILE journal row in its own
+  transaction. `core.logger.log_trade` gained an optional `conn` argument
+  for this. A crash before the journal row rolls back everything, and a
+  retry applies once.
+- `tools.reconcile_order resolve --confirm` passes the plan it printed. The
+  resolution recomputes the plan inside the write transaction and refuses
+  if any figure differs, for example after a sale booked in between.
+- The existing compare-and-set on the disputed row makes two racing
+  resolutions apply once.
+- A sale and a resolution give the same result in either order. The racing
+  test injects seeded jitter and asserts that both orderings occurred.
+
+#### 4. Deployment guide
+
+`FOURTH_PASS_VALIDATION.md` §10 still fetched and checked out
+`claude/cool-curie-rv9ccr`. It now:
+- deploys a reviewed commit of `claude/independent-review-fixes` by its full
+  ID, and verifies the ID's ancestry before the build;
+- separates staging from activation:
+  - *staging* (steps 0–5): a separate worktree, an image tagged
+    `singhquant:staged`, tests and simulations without network or `.env`,
+    and the upgrade rehearsed on an independent copy of a verified schema-1
+    backup;
+  - *activation* (step 6, still gated): stop every writer, take a final
+    verified schema-1 backup, check out the reviewed commit, retag the
+    tested image, migrate, start;
+- handles the older manually started dashboard holding 127.0.0.1:8501;
+- keeps the dashboard loopback-only.
+
+§13 restores from the final backup and the retained old image. It starts
+only the old bots, never the old compose dashboard, which publishes 8501 on
+every interface. The guide's
+database steps were run offline on a schema-1 file written by the old code,
+with the six December 18 fills:
+- the backups verified and stayed at schema 1;
+- the copy migrated twice;
+- the comparison printed `definition changed: none` and
+  `rows changed: none`.
+
+#### Tests and evidence
+
+- `tests/test_p8_followup_fixes.py`, 63 tests. They cover:
+  - contradictory buys and sells at submission and at reconciliation;
+  - partial and complete controls for both sides;
+  - rounding;
+  - the same verdict from the automatic and manual rules over a status ×
+    quantity table;
+  - kept reservations and blocked entries;
+  - the non-final fill across a restart;
+  - a counted stale history;
+  - protective exits;
+  - the allocation:
+    - up and down, with none, one or all shares sold;
+    - older holdings;
+    - a later purchase;
+    - unbooked shares;
+  - refusals that change nothing;
+  - a sale and a resolution in either order, and racing;
+  - two racing resolutions;
+  - a stale dry run;
+  - a crash before the journal row, then a retry;
+  - a version-1 copy with the six December 18 fills, migrated twice, with
+    every historical row unchanged.
+- On `b931d81`'s code, 30 of them fail and the 33 controls pass.
+- With only the item-2 check disabled, 5 of its tests fail. With only the
+  shared rule disabled, 10 fail.
+- No existing test was changed.
+- Full suite in the pinned venv: **650 passed** (577 + 10 + 63). No stray
+  `trades.db`.
+- All six outage simulations pass with no watchdog failure and no order
+  while the broker was unreachable. Maximum heartbeat ages are identical to
+  milestones 7 and 8 (stable/risky1: dec18 299.1/293.2 s, week
+  300.0/300.0 s, flapping 274.0/287.0 s, against 1800 s).
+
+**No schema change.** `SCHEMA_VERSION` stays 2, and no table, column or
+index was added.
+
+**Unchanged:**
+- strategy signals, budgets, model features, risk thresholds;
+- paper-only defaults and live-trading safeguards;
+- the 1800 s watchdog.
+
+**Remaining limitations.**
+- Every broker behaviour is from FakeAlpaca. How real Alpaca labels a
+  partial fill, reports a price correction or rounds fractional quantities
+  is not verified.
+- The 1e-6 relative tolerance fails closed. A broker quantity off by more
+  than that, for example through fee-adjusted fractional quantities, is
+  disputed and needs a manual resolution.
+- A buy correction refuses when the symbol's history after the fill holds a
+  write-off, an earlier dispute resolution or another non-fill event, or a
+  record that does not replay. So does a buy with unbooked shares around a
+  sale. These need an owner decision; nothing is guessed.
+- Nothing ran in Docker, on the Acer V7, Azure, Oracle or ARM64, or against
+  a real account. §10 step 6 stays gated.
 
 ---
 

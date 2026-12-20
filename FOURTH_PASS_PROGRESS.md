@@ -375,33 +375,132 @@ Commands are as in milestone 7, plus
   account.
 - §10 step 6 stays gated.
 
+## Milestone 9: P-8 follow-up (review of `b931d81`)
+
+A further independent review of `b931d81` found three P-8 defects and an
+outdated deployment guide. Same branch, `claude/independent-review-fixes`.
+Ancestry was verified: the remote tip was `b931d81`, with no later work.
+History was not rewritten.
+
+**The reviewer's tests.** `tests/test_p8_followup.py` was committed unchanged
+in `059cab6` (sha256 `ebc085602d1a3910...`), then run before any edit:
+
+| Code | Result |
+|---|---|
+| `b931d81` | **9 failed, 1 passed**, as the reviewer reported. The pass is the control. The failures are in three test functions: inconclusive status (4), contradictory status and quantity (4), price correction after a partial exit (1) |
+| `7126222` | **10 passed** |
+
+The 22 original probes (sha256 `97aad54e74c3f17d...`) and the six policy
+tests (`c47c9a1f7862159d...`) are unchanged and pass.
+
+| Commit | What |
+|---|---|
+| `059cab6` | the reviewer's ten tests, unchanged |
+| `7126222` | the three fixes below, and 63 tests in `tests/test_p8_followup_fixes.py` |
+| (this commit) | the deployment guide (§10, §13) and documentation |
+
+**Before and after** (details in `ENGINEERING_AUDIT.md` §15.8):
+
+| Item | Before (`b931d81`) | After |
+|---|---|---|
+| 1. Shared fill rules | A 5-share order reported "filled" or "rejected" with 2 booked 2 shares, spent $200 and flagged nothing, at submission and at reconciliation, for buys and sells | `portfolio.fill_report_problem` is the one rule for the engine and the planner. The report books nothing; the reservation and evidence are kept; entries are blocked. Partial fills are unchanged; rounding within 1e-6 is accepted |
+| 2. Conclusive evidence | A stale `partially_filled` snapshot, an unknown status, or "filled" / "rejected" with 2 of 5, repeating the booked figures, cleared the dispute | Only a final, consistent report clears it; anything else is evidence, repeats counted. A genuine non-final fill is booked, but the order stays disputed with the unfilled balance reserved. The valid final `canceled` report still resolves once |
+| 3. Allocated correction | 2 @ 100, 1 sold @ 80, corrected to 101 gave 1 @ 102, realized 0, cash −2 | 1 @ 101, realized −1, cash −2, derived by replaying the ledger's average-cost history. Unreliable history refuses with a specific message and the dispute stays open. The journal row is written in the same transaction. The dry-run plan is recomputed and must match |
+| 4. Deployment guide | §10 fetched and checked out `claude/cool-curie-rv9ccr` and built over the live image | §10 uses the reviewed commit of this branch by its full ID, verified before the build. Staging is separate from activation: worktree, `singhquant:staged`, rehearsal on a copy. A verified schema-1 backup is kept outside `./database`. The older dashboard on 127.0.0.1:8501 is handled; one writer only; step 6 is still gated. The §13 rollback restores the final backup and the kept old image, and never starts the old compose dashboard, which publishes 8501 on every interface |
+
+**Negative checks:**
+- On `b931d81`'s code: 30 of the 63 new tests fail, and the 33 controls
+  pass.
+- With only the item-2 check disabled: 5 of its tests fail.
+- With only the shared rule disabled: 10 fail.
+- The racing test asserts that both orderings occurred. Without jitter the
+  resolution always won, so the old code passed; with jitter it fails on the
+  old code.
+- No existing test was changed.
+
+**Database checks:**
+- A version-1 copy with the six synthetic December 18 fills migrates twice,
+  with every historical row unchanged and the new tables empty. This runs
+  as a test.
+- The guide's own database steps were also run offline:
+  - the "live" file was written by the old code (`0ea5f1b`);
+  - the backup with the old code and the final backup with the new code
+    both verify, stay at schema 1 and have the same sha256;
+  - the rehearsal copy migrates twice;
+  - the guide's comparison script printed `definition changed: none`,
+    `rows changed: none`, the two added tables and `schema 1 -> 2`.
+- No schema change in this milestone.
+
+**Results** (pinned venv, Python 3.11.18, no torch):
+- Reviewer's follow-up tests: 10 passed.
+- `test_p8_followup_fixes.py`: 63 passed.
+- Full suite: **650 passed**, 0 skipped (577 + 10 + 63).
+- No stray `trades.db`.
+- Outage simulations at `7126222`: all six exit 0 with 5 of 5 checks, no
+  watchdog failure and no order while the broker was unreachable. Maximum
+  heartbeat age is identical to milestones 7 and 8:
+
+| Scenario | stable | risky1 |
+|---|---|---|
+| dec18 | 299.1 s | 293.2 s |
+| week | 300.0 s | 300.0 s |
+| flapping | 274.0 s | 287.0 s |
+
+Commands:
+
+```bash
+python -m pytest tests/test_p8_followup.py -q --tb=short
+python -m pytest tests/ -q -p no:cacheprovider
+for strategy in stable risky1; do for scenario in dec18 week flapping; do python -m tools.outage_simulation --strategy "$strategy" --scenario "$scenario" || exit 1; done; done
+```
+
+**Unchanged:**
+- strategy signals, budgets, model features, risk thresholds;
+- live-trading safeguards, paper-only defaults;
+- the watchdog (1800 s).
+
+**Not done:**
+- No image built and no container started; Docker is not available here.
+- Nothing ran on the Acer V7, Azure, Oracle or ARM64, or against a real
+  account.
+- §10 step 6 stays gated.
+
 ## Status
 
-**Current task:** owner policies P-8 and P-9: complete on
-`claude/independent-review-fixes` (milestone 8). The fourth-pass report for
+**Current task:** the P-8 follow-up is complete on
+`claude/independent-review-fixes` (milestone 9). The fourth-pass report for
 `claude/cool-curie-rv9ccr` (`0ea5f1b`) stands as delivered.
 
 **Confirmed findings:**
 - F-01 to F-18 (`ENGINEERING_AUDIT.md` §15.2): all fixed.
 - R1 to R7 (milestone 7): all fixed.
 - P-8 and P-9 (§15.7): decided by the owner and implemented.
+- The P-8 follow-up items 1 to 4 (§15.8): fixed.
 
-**Tests:** 577 passed in the pinned venv. The six outage simulations pass.
+**Tests:** 650 passed in the pinned venv. The six outage simulations pass.
 
 **Outstanding (owner or physical host):**
 
 - Build the real `--with-rl` image and run the suite inside it. Expected:
-  576 passed, 1 skipped (inferred from the venv; not observed in an image).
+  649 passed, 1 skipped (inferred from the venv; not observed in an image).
 - Validate on the Acer V7 (`FOURTH_PASS_VALIDATION.md` §10–11):
-  - steps 1–5: backup, build, tests in the image, simulations, database
-    check;
-  - only then, and only with owner approval, step 6;
+  - steps 0–5 (staging):
+    - verify the reviewed commit;
+    - take a verified schema-1 backup;
+    - build `singhquant:staged` in a worktree;
+    - run the tests and the six simulations in that image;
+    - rehearse the upgrade on a copy;
+  - only then, and only with owner approval, step 6 (activation). Before
+    starting, stop the older manually started dashboard on 127.0.0.1:8501
+    and every other writer;
   - after step 6, confirm `docker compose port dashboard 8501` prints
     `127.0.0.1:8501`;
   - the supervised session and the network drill.
 - ARM64 build and tests.
 - Confirm the real API rate limits, and how real Alpaca and Polygon replies
   look under 429 and 5xx.
+- Confirm how real Alpaca labels partial fills, reports price corrections
+  and rounds fractional quantities, against the 1e-6 tolerance.
 - Rehearse the disputed-fill procedure (`docs/DEPLOYMENT.md`) on a copy of
   the database, never on the live one, before relying on it.
 - Decide policies P-1 to P-7.
@@ -416,14 +515,22 @@ Commands are as in milestone 7, plus
 - The manual resolution trusts the operator's reading of the broker's fill
   record. It checks that reading against the last recorded broker report,
   but it cannot fetch the broker's fill activities itself.
+- A buy correction refuses, by design, in three cases:
+  - the history after the fill holds a write-off, an earlier dispute
+    resolution or another non-fill event;
+  - the history does not replay;
+  - unbooked shares came around a sale.
+
+  These need an owner decision.
+- A broker quantity outside the 1e-6 rounding tolerance is disputed (fail
+  closed).
 - Schema version 2 has no down-migration (see validation §13).
 - The SDK hardening relies on private attributes, guarded so the bot refuses
   to run if they change.
 
 **Recommended next action:**
-1. Review commits `b73ca9b`, `ce1f8db`, `6792f07`, `d2ccdad` and the
-   documentation commit.
-2. On the Acer, run `FOURTH_PASS_VALIDATION.md` §10 steps 1–5 from this
-   branch.
+1. Review commits `059cab6`, `7126222` and the documentation commit.
+2. On the Acer, run `FOURTH_PASS_VALIDATION.md` §10 steps 0–5 for the
+   reviewed commit.
 3. Owner approval for step 6.
 4. Run one supervised paper session before any unattended run.

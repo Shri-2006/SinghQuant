@@ -210,17 +210,30 @@ flag, cross-strategy liquidation, unenforced budgets, ...).
 
 ### Resolving a disputed fill
 
-A fill is **disputed** when the broker's report contradicts what is booked:
+A fill is **disputed** when the broker's report contradicts what is booked,
+or contradicts itself:
 - a filled quantity that cannot be booked: missing, larger than requested, or
   smaller than already booked;
+- a status that contradicts the quantity: "filled" with less than the whole
+  order, or "rejected" with shares. A 5-share order reported filled with 2
+  books nothing;
 - a final report that revises the average price of booked shares;
 - a quantity increase without a price.
+
+The engine, at submission and at every later check, applies the same
+status and quantity rules as the manual resolution below. A small rounding
+difference (one part in a million of the order) is accepted. A partial fill
+("partially_filled", or "canceled" or "expired" with part filled) is not a
+dispute.
 
 The order stays open as `inconsistent_fill` and books nothing that the
 report does not prove. The strategy opens no new entries until the dispute
 ends (owner policy P-8).
 
 What does not end a dispute:
+- a report whose status is not final: a working "partially_filled" snapshot
+  or a status the engine does not recognise, even when it repeats the booked
+  figures exactly;
 - a later "order not found" from the broker;
 - a report without a price;
 - a failed lookup or an outage;
@@ -231,16 +244,25 @@ What does not end a dispute:
 Each of these is added to the dispute's evidence, with the time and the
 number of times it was seen.
 
+A genuine new fill reported while the order is still working at the broker
+is booked, and is recorded in the evidence. The order stays disputed until a
+final report confirms it, so the unfilled balance keeps its reservation and
+entries stay blocked.
+
 **Protective exits still run.** A stop or kill-switch sell of the booked
 shares is allowed once the broker has reported the disputed buy final, or
 has no record of it. Such a buy cannot fill any more. While a disputed buy
 may still fill, and for a disputed sell, sells of that symbol stay blocked.
 
 **1. Wait for the automatic path.** The engine checks the order each cycle.
-If the broker's final figures agree with the ledger, or are a consistent fill
-it can book, the dispute is closed as `resolved_auto`. A RECONCILE row with
-status `dispute_resolved` is written. Do not touch the database while this can
-still happen.
+The dispute is closed as `resolved_auto` in two cases:
+- the broker reports a **final** status whose quantity and average price
+  agree with the ledger;
+- the broker reports a final status with a consistent fill that the engine
+  can book.
+
+A RECONCILE row with status `dispute_resolved` is written. Do not touch the
+database while this can still happen.
 
 **2. Read the dispute.** This is read-only:
 
@@ -288,14 +310,48 @@ Order #1 stable buy 5 SPY, dispute #1: final report revises the average of the 2
 DRY RUN: nothing changed. Check every figure against the broker, then add --confirm.
 ```
 
+If some of the bought shares have been sold since, the dry run shows how the
+correction is split. Same dispute, but one of the two shares was sold at $80
+before the resolution:
+
+```
+Order #1 stable buy 5 SPY, dispute #1: final report revises the average of the 2.0 booked shares from 100.0 to 101.0
+  booked now      2 @ 100
+  broker (yours)  canceled 2 @ 101
+  last recorded   canceled 2 @ 101 (2026-12-20T01:22:56.677103)
+  ledger change   qty +0, cash -2.00, realized P&L -1.00
+  position        1 @ 100 -> 1 @ 101
+DRY RUN: nothing changed. Check every figure against the broker, then add --confirm.
+```
+
+**How a buy's price correction is split.** The tool replays the symbol's
+ledger events since the order's first fill, using average-cost accounting.
+It replays them twice: once as booked, and once with the order's fills at
+the broker's price.
+- The replay as booked must reproduce every recorded quantity, every
+  recorded average and the current position. Otherwise the tool refuses.
+- The difference between the two replays gives the split:
+  - the part carried by shares sold since goes to realized P&L;
+  - the rest goes to the cost of the shares still held.
+- Cash moves by the whole difference.
+
+It never estimates the split from the current quantity alone.
+
+A sell's proceeds correction is realized in full, because the cost of the
+shares sold does not change.
+
 **5. Confirm.** Repeat the same command with `--confirm`. In one
 transaction it:
+- recomputes the plan, and refuses if it differs from what the dry run
+  printed (for example because a sale was booked in between). Nothing
+  changes; run the dry run again and re-check it;
 - updates the order to the broker's final figures;
 - books any unbooked shares;
-- corrects the cost (buy) or proceeds (sell) of booked shares;
+- corrects the cost (buy, split as above) or proceeds (sell) of booked
+  shares;
 - moves cash by the exact dollar difference;
-- writes a `DISPUTE_RESOLUTION` ledger event and a RECONCILE row
-  (`dispute_resolved_manual`).
+- writes a `DISPUTE_RESOLUTION` ledger event and the RECONCILE journal row
+  (`dispute_resolved_manual`). Either both are written or neither is.
 
 The dispute is closed as `resolved_manual` with your name, the note, the
 time and the adjustments. Its original evidence is kept unchanged.
@@ -314,6 +370,24 @@ time and the adjustments. Its original evidence is kept unchanged.
   position discrepancy for `tools.reconcile_position`;
 - a sell of more shares than the ledger holds;
 - a buy correction larger than the cost of the shares still held;
+- **a buy correction the ledger history cannot allocate reliably.** The
+  message names the cause and ends "The correction cannot be allocated
+  reliably, so nothing was changed and the dispute stays open: resolve it
+  with the owner". The causes are:
+  - the order has no broker order id;
+  - its fill events do not match what is booked;
+  - an event's quantity or average does not follow from the events before
+    it;
+  - the history does not end at the current position;
+  - an event other than a fill or an adoption of shares changed the symbol
+    after the order's fill, for example a write-off or an earlier dispute
+    resolution;
+- unbooked shares filled at a time the ledger does not record:
+  - for a buy, when a sale, or a quantity change other than a fill or an
+    adoption (a write-off, for example), was booked after the order was
+    submitted;
+  - for a sell, when a purchase or adoption, or such a quantity change, was
+    booked after the order was submitted;
 - figures that differ from the broker's last recorded report. If the broker
   has corrected its fills since, add `--evidence-differs` and say so in
   `--note`. The resolution records that it overrode the evidence.
